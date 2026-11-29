@@ -7,15 +7,15 @@ Implements the `robotd` row of [`architecture.md`](architecture.md) §1 and cove
 [`apirrone/microduck_runtime`](https://github.com/apirrone/microduck_runtime), referred to
 throughout as *the runtime*.
 
-**Only the alpha variant, only the Radxa, only the v2 `imu_to_dxl` board.** v1/v1.5/v1.6, the
-four other IMUs, the three cameras and the Pi are dropped, and every shipped policy is
+**Only the alpha variant and the Radxa, now with this duck's replacement LSM6DSV16X IMU board.**
+The original alternative IMUs, the three cameras and the Pi are dropped, and every shipped policy is
 `alpha_*`. The wheeled configuration survives as one params switch — `policy.mode = "roller"`
 (§4.2) — because what it selects is a policy set and a tuning preset, not a hardware variant.
 
 ## 1. The shape of it
 
-One process, one serial bus, one 50 Hz loop. The loop reads all sixteen devices on the bus in
-a single transaction, decides fifteen joint targets, and writes them back. Everything else —
+One process, one serial bus, one 50 Hz loop. The loop reads the Protocol 1 IMU, then the fifteen
+Protocol 2 servos, decides fifteen joint targets, and writes them back. Everything else —
 clients, health, telemetry — hangs off that loop without ever being able to block it.
 
 ### 1.1 The bus, and who owns the port
@@ -29,19 +29,19 @@ second port:
                               │  duck_control::bus::DynamixelIo
                               │  serialport · TIOCEXCL
                               ▼
-         /dev/ttyS2 · 1 Mbps · Dynamixel protocol v2
+         /dev/ttyS2 · 1 Mbps · Dynamixel protocols 1 + 2
                               │
     ┌────────────┬────────────┴───────┬──────────────────┐
     │            │                    │                  │
   id 200       20–24                30–34             10–14
- imu_to_dxl   left leg        neck · head · mouth     right leg
-  v2 board    5 servos             5 servos           5 servos
+ replacement  servo IDs           neck · head        servo IDs
+  P1 IMU      P2 group            mouth · P2         P2 group
 ```
 
-This duck now uses a replacement IMU at `id 200`, 1Mbps, with Protocol1-compatible
-PING/READ at address56/15 bytes. Each tick reads it first, then reads the fifteen
-Protocol2 servos at124/12. Both transactions share one UART and execute sequentially;
-the IMU is never included in a Protocol2 sync-read ID list.
+This duck now uses a replacement IMU at `id 200`, 1 Mbps, with Protocol 1-compatible
+PING/READ at address 56, length 15 bytes. Each tick reads it first, then reads the fifteen
+Protocol 2 servos at address 124, length 12 bytes. Both transactions share one UART and execute
+sequentially; the IMU is never included in a Protocol 2 sync-read ID list.
 
 **One owner at a time; tty exclusivity alone does not enforce it.** `serialport` sets `TIOCEXCL`, which
 turns a second *unprivileged* open into `EBUSY` — but `robotd.service` runs as root, because
@@ -144,8 +144,8 @@ targets and none of them can send one. That is the borrow checker, not a convent
 
 ### 1.4 The tick
 
-50 Hz, one `tokio` task on its own runtime so IPC work cannot sit in front of it. Two bus
-transactions per tick, plus a third once a second:
+50 Hz, one `tokio` task on its own runtime so IPC work cannot sit in front of it. Three bus
+transactions per tick (two reads and one write), plus a slow sensor read once a second:
 
 ```text
 read()          P1 READ56 IMU, then P2 sync_read124 · 15 servos   (§2.1)
@@ -355,24 +355,25 @@ caller keeps its previous sample rather than treating one miss as news.
 **Protocol2 sync reads may use fast sync read** (0x8A), controlled by
 `bus.fast_sync_read`. It applies only to servos; their firmware must support it.
 The replacement Protocol1 IMU does not need this instruction. Its separate READ
-uses a cloned descriptor with a4ms per-read timeout, while servo reads retain
-30ms. A missing, invalid, short or error-status IMU reply fails the complete tick
+uses a cloned descriptor with a 4 ms per-read timeout, while servo reads retain
+30 ms. This is a timeout per read call, not a hard limit on the entire IMU transaction.
+A missing, invalid, short or error-status IMU reply fails the complete tick
 and enters existing dropped-read handling; it is never substituted with upright.
 The clone is not a separate open or reader thread, and closes with the servo
 handle before a factory-baud reopen.
 
-Replacement IMU measurement bytes0..5 are int16 LE gyro at17.5mdps/LSB;
-bytes6..11 are half XYZ with positive w reconstructed. Byte12 is a sample
-counter,13 an incompletely documented firmware status,14 reserved. Staleness
-includes all15 bytes so unchanged orientation with an advancing counter is fresh.
+Replacement IMU measurement bytes 0..5 are int16 LE gyro at 17.5 mdps/LSB;
+bytes 6..11 are half XYZ with positive w reconstructed. Byte 12 is a sample
+counter, 13 an incompletely documented firmware status, 14 reserved. Staleness
+includes all 15 bytes so unchanged orientation with an advancing counter is fresh.
 For this zero3, measured trunk=[sensorZ,-sensorX,-sensorY]; Beta retains its mount.
 The prior board's 1/16.4 gyro coefficient and address124 path are removed.
 
 The w≈0 reconstruction anomaly remains unresolved and recorded in
 `docs/project/2026-11-29-replacement-imu.txt`. The `imu-observation-check` example
-can verify production IO and the actual61-element observation builder with
-robotd stopped, no policy loaded and no device writes. Diagnostic schema2
-records full15-byte IMU reads separately and labels each logical raw slot's address.
+can verify production IO and the actual 61-element observation builder with
+robotd stopped, no policy loaded and no device writes. Diagnostic schema 2
+records full 15-byte IMU reads separately and labels each logical raw slot's address.
 
 **Board temperature is a third source, and not on the bus at all.** The hottest of the SoC's
 thermal zones, read from `sysfs` in the same once-a-second sample (`robotd/src/soc.rs`). It
@@ -410,7 +411,7 @@ The seam:
 
 ```rust
 trait RobotIo {
-    fn read(&mut self) -> Result<Sensors>;                 // joints + IMU, one transaction
+    fn read(&mut self) -> Result<Sensors>;                 // sequential IMU + joint reads
     fn write(&mut self, targets: &JointTargets) -> Result<()>;
     fn set_gain(&mut self, kp: u16) -> Result<()>;         // one write per joint, not per tick
     fn set_torque(&mut self, on: bool) -> Result<()>;      // idem
@@ -1185,7 +1186,7 @@ Each test's comment says which failure it exists to prevent, per the repo conven
 |---|---|
 | `duck-control` as a workspace crate | boundary enforced by the compiler, no second repo |
 | bus layer written fresh, constants borrowed | thin code, but the tuned numbers are not re-derived |
-| the IMU in the motors' `sync_read` | it is a device on the same bus; no IMU abstraction |
+| sequential P1 IMU READ and P2 motor `sync_read` on one UART | the replacement board speaks P1; keep one bus owner and no concurrent readers |
 | Rust consts for the model | one robot exists |
 | params file, not watched | establishes the file and its location; the watcher is later |
 | policy path in params, default = release dir | updates carry the policy; devs override it |
