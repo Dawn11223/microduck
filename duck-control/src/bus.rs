@@ -1,8 +1,8 @@
 //! The Dynamixel bus.
 //!
-//! One combined `sync_read` per tick covering the IMU board and all 15 servos, and one
-//! `sync_write` of goal positions. The IMU is listed first so it answers before the servo
-//! burst.
+//! A Protocol 1 READ of the replacement IMU, followed by a Protocol 2 `sync_read`
+//! of all 15 servos and a `sync_write` of goal positions. Both protocols share one
+//! exclusively opened UART and are always used sequentially by its owner.
 //!
 //! Every sync read here is a **fast** sync read (protocol 2.0 instruction 0x8A): the devices
 //! append their answers to one status packet from the broadcast id instead of each sending
@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use rustypot::servo::dynamixel::xl330::Xl330Controller;
 
-use crate::imu::{IMU_BLOCK_LEN, SflpDecoder};
+use crate::imu::{IMU_BLOCK_LEN, IMU_LIVE_BLOCK_LEN, IMU_READ_ADDR, SflpDecoder};
 use crate::io::{ImuStale, IoError, JointTargets, Result, RobotIo, Sensors, SlowSensors};
 use crate::model::{
     BAUD_RATE, CURRENT_LIMIT_MA, EXPECTED_REGISTERS, FACTORY_BAUD_RATE, FACTORY_ID,
@@ -32,8 +32,7 @@ use crate::model::{
 };
 
 /// Start of the contiguous block read every tick: `present_pwm`, `present_current`,
-/// `present_velocity`, `present_position`. Twelve bytes covers all four, and happens to be
-/// exactly what the IMU board serves at the same address.
+/// `present_velocity`, `present_position`. IMU data is at its own Protocol 1 address.
 const READ_ADDR: u8 = 124;
 const READ_LEN: u8 = 12;
 
@@ -70,6 +69,9 @@ const VOLTS_PER_COUNT: f64 = 0.1;
 /// A healthy 16-device read completes well inside this. Capping it means a missing device
 /// costs a bounded hiccup rather than stalling the loop on the serial driver's default.
 const READ_TIMEOUT: Duration = Duration::from_millis(30);
+/// Per-read timeout for the small IMU reply; do not copy the diagnostic 100ms wait
+/// into the 20ms control period. A failed transaction uses existing dropped-read handling.
+const IMU_READ_TIMEOUT: Duration = Duration::from_millis(4);
 
 /// How long a servo is off the bus after a REBOOT before it answers again — "a few hundred
 /// milliseconds" per [`RobotIo::reboot`], with margin. Pinging too early would read a servo
@@ -101,14 +103,14 @@ struct StaleImuTracker {
     /// `None` until the first block. A fixed initial value cannot work here: it would have to
     /// be all zeros, and an all-zero block is exactly what a board whose SFLP table is still
     /// empty sends — scoring a stale read against a predecessor that never existed.
-    last: Option<[u8; IMU_BLOCK_LEN]>,
+    last: Option<[u8; IMU_LIVE_BLOCK_LEN]>,
     stale: ImuStale,
 }
 
 impl StaleImuTracker {
     /// Records one block and returns the length of the run it belongs to — 0 when the block is
     /// fresh, which is the overwhelmingly common answer.
-    fn observe(&mut self, block: &[u8; IMU_BLOCK_LEN]) -> u64 {
+    fn observe(&mut self, block: &[u8; IMU_LIVE_BLOCK_LEN]) -> u64 {
         if self.last.replace(*block) == Some(*block) {
             self.stale.total = self.stale.total.saturating_add(1);
             self.stale.run = self.stale.run.saturating_add(1);
@@ -121,11 +123,12 @@ impl StaleImuTracker {
 
 pub struct DynamixelIo {
     controller: Xl330Controller,
+    /// Duplicated descriptor, not a second open. No independent reader/thread.
+    /// Option permits dropping both descriptors before a factory-baud reopen.
+    imu_port: Option<Box<dyn serialport::SerialPort>>,
     /// Kept so the port can be reopened at the factory baud rate: `rustypot` owns the serial
     /// handle outright and offers no way to change its speed in place.
     port: String,
-    /// IMU first, then the servos in [`JOINT_IDS`] order — the order blocks come back in.
-    ids: Vec<u8>,
     /// Kept for the same reason as `port`: [`Self::reopen`] builds a new controller, and one
     /// built without this would silently drop back to a plain sync read for the rest of the
     /// process — a motor swap quietly halving the tick's bus budget.
@@ -148,16 +151,12 @@ impl DynamixelIo {
     /// Open the bus. `fast_sync_read` is `bus.fast_sync_read` from `robotd.toml` — see
     /// [`open_controller`] for what it costs to have wrong.
     pub fn open(port: &str, fast_sync_read: bool) -> Result<Self> {
-        let controller = open_controller(port, BAUD_RATE, fast_sync_read)?;
-
-        let mut ids = Vec::with_capacity(NUM_JOINTS + 1);
-        ids.push(IMU_DXL_ID);
-        ids.extend_from_slice(&JOINT_IDS);
+        let (controller, imu_port) = open_controller(port, BAUD_RATE, fast_sync_read)?;
 
         Ok(Self {
             controller,
+            imu_port: Some(imu_port),
             port: port.to_owned(),
-            ids,
             fast_sync_read,
             impact_guard: ImpactGuard::DEFAULT,
             current_limit_ma: CURRENT_LIMIT_MA,
@@ -397,9 +396,23 @@ impl DynamixelIo {
     /// silent IMU board otherwise surfaces as the first [`RobotIo::read`] failing — which, from
     /// outside, looks exactly like no robot at all.
     pub fn imu_answers(&mut self) -> Result<bool> {
-        self.controller
-            .ping(IMU_DXL_ID)
+        rustypot::DynamixelProtocolHandler::v1()
+            .ping(self.imu_port.as_mut().expect("open IMU descriptor").as_mut(), IMU_DXL_ID)
             .map_err(|e| IoError::Bus(format!("ping imu {IMU_DXL_ID}: {e}")))
+    }
+
+    fn read_imu_block(&mut self) -> Result<[u8; IMU_LIVE_BLOCK_LEN]> {
+        let (bytes, status) = rustypot::DynamixelProtocolHandler::v1()
+            .read_with_error(self.imu_port.as_mut().expect("open IMU descriptor").as_mut(),
+                             IMU_DXL_ID, IMU_READ_ADDR, IMU_LIVE_BLOCK_LEN as u8)
+            .map_err(|e| IoError::Bus(format!("Protocol1 imu READ {IMU_READ_ADDR}: {e}")))?;
+        if !status.is_ok() {
+            return Err(IoError::Bus(format!("Protocol1 imu status error {:#04x}", status.byte())));
+        }
+        let got = bytes.len();
+        bytes.try_into().map_err(|_| IoError::ShortRead {
+            what: "Protocol1 imu block", expected: IMU_LIVE_BLOCK_LEN, got,
+        })
     }
 
     /// Flash a factory-fresh servo so it takes the place of the one that is missing.
@@ -518,7 +531,10 @@ impl DynamixelIo {
     /// — one with no port, never used — standing in while the real one is dropped.
     fn reopen(&mut self, baud: u32) -> Result<()> {
         self.controller = Xl330Controller::new();
-        self.controller = open_controller(&self.port, baud, self.fast_sync_read)?;
+        drop(self.imu_port.take());
+        let (controller, imu_port) = open_controller(&self.port, baud, self.fast_sync_read)?;
+        self.controller = controller;
+        self.imu_port = Some(imu_port);
         Ok(())
     }
 
@@ -632,7 +648,7 @@ impl DynamixelIo {
 /// Nothing here probes for support. A device that does not answer looks exactly like one that
 /// is unpowered, and a startup probe would have to tell those apart to say anything useful —
 /// so the answer is a key someone turns off, not a guess this code makes every boot.
-fn open_controller(port: &str, baud: u32, fast_sync_read: bool) -> Result<Xl330Controller> {
+fn open_controller(port: &str, baud: u32, fast_sync_read: bool) -> Result<(Xl330Controller, Box<dyn serialport::SerialPort>)> {
     let serial = serialport::new(port, baud)
         .timeout(READ_TIMEOUT)
         .open()
@@ -640,13 +656,15 @@ fn open_controller(port: &str, baud: u32, fast_sync_read: bool) -> Result<Xl330C
             path: port.to_owned(),
             source: std::io::Error::other(e),
         })?;
+    let mut imu_port = serial.try_clone().map_err(|e| IoError::Bus(format!("clone IMU descriptor: {e}")))?;
+    imu_port.set_timeout(IMU_READ_TIMEOUT).map_err(|e| IoError::Bus(format!("IMU timeout: {e}")))?;
     let controller = Xl330Controller::new().with_protocol_v2();
     let controller = if fast_sync_read {
         controller.with_fast_sync_read()
     } else {
         controller
     };
-    Ok(controller.with_serial_port(serial))
+    Ok((controller.with_serial_port(serial), imu_port))
 }
 
 /// Which servo a factory-fresh one should become, given the IDs that did not answer.
@@ -669,17 +687,26 @@ impl RobotIo for DynamixelIo {
         } else {
             0
         };
+        let imu_block = self.read_imu_block();
+        if tracing {
+            crate::diagnostic::record(crate::diagnostic::Event::ImuRead {
+                start_ns: read_start, end_ns: crate::diagnostic::now_ns(),
+                ok: imu_block.is_ok(), raw: imu_block.as_ref().copied().unwrap_or([0; IMU_LIVE_BLOCK_LEN]),
+            });
+        }
+        let imu_block = imu_block?;
         let blocks = self
             .controller
-            .sync_read_raw_data(&self.ids, READ_ADDR, READ_LEN);
+            .sync_read_raw_data(&JOINT_IDS, READ_ADDR, READ_LEN);
         if tracing {
             let end_ns = crate::diagnostic::now_ns();
             let valid = blocks.as_ref().is_ok_and(|b| {
-                b.len() == NUM_JOINTS + 1 && b.iter().all(|block| block.len() == READ_LEN as usize)
+                b.len() == NUM_JOINTS && b.iter().all(|block| block.len() == READ_LEN as usize)
             });
             let mut raw = [[0; 12]; NUM_JOINTS + 1];
             if valid {
-                for (dest, src) in raw.iter_mut().zip(blocks.as_ref().unwrap()) {
+                raw[0].copy_from_slice(&imu_block[..IMU_BLOCK_LEN]);
+                for (dest, src) in raw[1..].iter_mut().zip(blocks.as_ref().unwrap()) {
                     dest.copy_from_slice(src);
                 }
             }
@@ -691,27 +718,26 @@ impl RobotIo for DynamixelIo {
             });
         }
         let blocks =
-            blocks.map_err(|e| IoError::Bus(format!("combined imu+motor sync_read: {e}")))?;
+            blocks.map_err(|e| IoError::Bus(format!("motor sync_read: {e}")))?;
 
-        if blocks.len() != self.ids.len() {
+        if blocks.len() != NUM_JOINTS {
             return Err(IoError::ShortRead {
                 what: "sync_read blocks",
-                expected: self.ids.len(),
+                expected: NUM_JOINTS,
                 got: blocks.len(),
             });
         }
 
         let mut sensors = Sensors::default();
 
-        // Slot 0 is the IMU board.
-        if blocks[0].len() == IMU_BLOCK_LEN {
+        {
             let mut raw = [0u8; IMU_BLOCK_LEN];
-            raw.copy_from_slice(&blocks[0]);
+            raw.copy_from_slice(&imu_block[..IMU_BLOCK_LEN]);
             // Say so, or the counters are numbers nobody ever reads — but only once the run
             // is long enough to mean something. Rate-limited past that because a board which
             // has stopped refreshing produces one of these every single tick, and 50 Hz of
             // identical warnings would evict the journal.
-            let run = self.stale_imu.observe(&raw);
+            let run = self.stale_imu.observe(&imu_block);
             if run == STALE_RUN_WARN || (run > STALE_RUN_WARN && run.is_multiple_of(500)) {
                 tracing::warn!(
                     consecutive = run,
@@ -720,15 +746,9 @@ impl RobotIo for DynamixelIo {
                 );
             }
             sensors.imu = self.imu.decode(&raw);
-        } else {
-            return Err(IoError::ShortRead {
-                what: "imu block",
-                expected: IMU_BLOCK_LEN,
-                got: blocks[0].len(),
-            });
         }
 
-        for (joint, block) in blocks[1..].iter().enumerate() {
+        for (joint, block) in blocks.iter().enumerate() {
             if block.len() != READ_LEN as usize {
                 return Err(IoError::ShortRead {
                     what: "motor block",
@@ -995,6 +1015,7 @@ mod tests {
         let name = slave.name().unwrap();
         drop(slave);
         let mut io = DynamixelIo::open(&name, false).unwrap();
+        io.imu_port.as_mut().unwrap().set_timeout(Duration::from_millis(100)).unwrap();
         master.set_timeout(Duration::from_secs(1)).unwrap();
         let peer = std::thread::spawn(move || {
             let mut request = [0; 6];
@@ -1008,6 +1029,36 @@ mod tests {
         let answered = io.imu_answers().unwrap_or(false);
         let request = peer.join().unwrap();
         assert!(answered, "replacement IMU did not answer; transmitted {request:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_imu_requires_full_error_free_live_block() {
+        use std::io::{Read, Write};
+        use serialport::SerialPort;
+        for (length, error, wanted) in [(15, 0, true), (14, 0, false), (15, 4, false)] {
+            let (mut master, slave) = serialport::TTYPort::pair().unwrap();
+            let name = slave.name().unwrap();
+            drop(slave);
+            let mut io = DynamixelIo::open(&name, false).unwrap();
+            io.imu_port.as_mut().unwrap().set_timeout(Duration::from_millis(100)).unwrap();
+            master.set_timeout(Duration::from_secs(1)).unwrap();
+            let peer = std::thread::spawn(move || {
+                let mut request = [0; 8];
+                master.read_exact(&mut request).unwrap();
+                assert_eq!(request, [255,255,200,4,2,56,15,234]);
+                let mut reply = vec![255,255,200,length+2,error];
+                reply.extend(std::iter::repeat_n(1, length as usize));
+                let sum = reply[2..].iter().fold(0u8, |a,b| a.wrapping_add(*b));
+                reply.push(!sum);
+                master.write_all(&reply).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            });
+            let result = io.read_imu_block();
+            peer.join().unwrap();
+            assert_eq!(result.is_ok(), wanted, "length={length}, status={error}: {result:?}");
+            if wanted { assert_eq!(result.unwrap(), [1;15]); }
+        }
     }
 
     /// One silent servo is the only case a swap can be inferred from. With two silent there is
@@ -1053,8 +1104,8 @@ mod tests {
         assert!((one_count * 60.0 / (2.0 * PI) - expected_rpm).abs() < 1e-12);
     }
 
-    fn block(n: u8) -> [u8; IMU_BLOCK_LEN] {
-        [n; IMU_BLOCK_LEN]
+    fn block(n: u8) -> [u8; IMU_LIVE_BLOCK_LEN] {
+        [n; IMU_LIVE_BLOCK_LEN]
     }
 
     /// The first block has no predecessor, so it cannot be a repeat of one. This is not a
@@ -1077,6 +1128,17 @@ mod tests {
             assert_eq!(t.observe(&block(n)), 0);
         }
         assert_eq!(t.stale, ImuStale { total: 0, run: 0 });
+    }
+
+    #[test]
+    fn unchanged_measurement_with_advancing_sample_counter_is_fresh() {
+        let mut t = StaleImuTracker::default();
+        let mut raw = [0; IMU_LIVE_BLOCK_LEN];
+        for count in [254, 255, 0, 1] {
+            raw[12] = count;
+            assert_eq!(t.observe(&raw), 0);
+        }
+        assert_eq!(t.stale.total, 0);
     }
 
     /// A hiccup: two identical blocks, then the board recovers. The total remembers it — that

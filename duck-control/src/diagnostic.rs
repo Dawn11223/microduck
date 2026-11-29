@@ -10,6 +10,12 @@ use crate::{ACTION_LEN, NUM_JOINTS, OBS_LEN};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
+    ImuRead {
+        start_ns: u64,
+        end_ns: u64,
+        ok: bool,
+        raw: [u8; crate::imu::IMU_LIVE_BLOCK_LEN],
+    },
     BusRead {
         start_ns: u64,
         end_ns: u64,
@@ -80,6 +86,9 @@ impl Sink {
 fn write_record(out: &mut impl Write, record: &Stamped) -> std::io::Result<()> {
     use serde_json::json;
     let event = match &record.event {
+        Event::ImuRead { start_ns, end_ns, ok, raw } => json!({
+            "kind":"imu_read", "protocol":1,"id":200,"address":56,
+            "start_ns":start_ns,"end_ns":end_ns,"ok":ok,"raw":raw }),
         Event::BusRead {
             start_ns,
             end_ns,
@@ -207,11 +216,14 @@ fn start_capture(
     serde_json::to_writer(
         &mut out,
         &serde_json::json!({
-            "kind":"meta", "schema":1, "monotonic_ns":now_ns(),
+            "kind":"meta", "schema":2, "monotonic_ns":now_ns(),
             "realtime_ns":duck_ipc_proto::clock::realtime_ns(),
             "joint_ids":crate::JOINT_IDS, "joint_names":crate::JOINT_NAMES,
             "raw_bus_ids":std::iter::once(200).chain(crate::JOINT_IDS).collect::<Vec<_>>(),
-            "raw_bus_address":124,"raw_bus_length":12,
+            "raw_bus_addresses":std::iter::once(56).chain(std::iter::repeat_n(124, NUM_JOINTS)).collect::<Vec<_>>(),
+            "raw_bus_length":12,
+            "raw_bus_layout":"logical slot0=IMU first12 at P1/56; slots1..=P2 servo124; sequential transactions",
+            "imu_live_length":15,"imu_protocol":1,"imu_address":56,
             "knee_ids":[12,22],"knee_address":116,"knee_length":32,
             "knees_enabled":knees, "duration_s":seconds,
             "write_ok_means":"host transmission succeeded; knee Goal is independent readback",
@@ -356,6 +368,18 @@ mod tests {
         assert_eq!(v["event"]["raw"][15][1], 255);
         assert_eq!(v["event"]["start_ns"], 100);
         assert_eq!(v["event"]["end_ns"], 120);
+    }
+
+    #[test]
+    fn imu_trace_retains_counter_and_status_outside_measurement_bytes() {
+        let mut raw = [0; crate::imu::IMU_LIVE_BLOCK_LEN];
+        raw[12] = 253;
+        raw[13] = 8;
+        let v = value(Event::ImuRead {start_ns:10, end_ns:20, ok:true, raw});
+        assert_eq!(v["event"]["raw"][12], 253);
+        assert_eq!(v["event"]["raw"][13], 8);
+        assert_eq!(v["event"]["address"], 56);
+        assert_eq!(v["event"]["protocol"], 1);
     }
 
     #[test]

@@ -1,25 +1,25 @@
-//! The `imu_to_dxl` v2 board (LSM6DSV16X), decoded.
+//! This duck's replacement `imu_to_dxl` board (LSM6DSV16X), decoded.
 //!
-//! One IMU, one code path. The board rides the Dynamixel bus and its 12-byte block is
-//! fetched in the same `sync_read` as the servos, so there is no separate sensor to poll
-//! and no fusion to run on the host — the chip's SFLP block ships a game-rotation
-//! quaternion and estimates its own gyro bias.
-//!
-//! Block layout at address 124:
+//! Protocol 1-compatible READ at address 56 returns 15 bytes. The first twelve
+//! carry the measurements below; byte 12 is the rolling sample counter, byte 13
+//! is a firmware status byte (not fully documented), and byte 14 is reserved.
+//! The servos remain Protocol 2 and are read separately on the same UART.
 //!
 //! | bytes | contents |
 //! |---|---|
-//! | 0..6  | gyro x/y/z, `i16` LE raw counts, `counts / 16.4 = °/s` (±2000 dps full scale) |
+//! | 0..6  | gyro x/y/z, `i16` LE, 17.5 mdps/LSB (±500 dps) |
 //! | 6..12 | SFLP quaternion x/y/z as IEEE half-precision; `w = √(1 − x² − y² − z²)` |
 //!
-//! The board's full diagnostic block is 20 bytes (it also carries raw accelerometer, a
-//! sample counter and status flags). The control loop consumes only the first 12 so the
-//! read fits alongside the servos in one transaction.
+//! Known unresolved issue: reconstructing positive w near zero produced repeatable
+//! several-degree gravity steps during the 2026-11-29 yaw checks. This integration
+//! preserves that reconstruction and median filter; it does not claim to fix it.
 
 use crate::model::NUM_JOINTS;
 
-/// Bytes of the v2 board's block consumed per tick.
+/// Measurement bytes consumed by the decoder.
 pub const IMU_BLOCK_LEN: usize = 12;
+pub const IMU_READ_ADDR: u8 = 56;
+pub const IMU_LIVE_BLOCK_LEN: usize = 15;
 
 /// What the control loop knows about the robot's orientation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,12 +44,9 @@ impl Default for ImuData {
     }
 }
 
-/// The board reports `counts / 16.4 = °/s` (IMU-DXL PROTOCOL.md §5), i.e. 1 LSB =
-/// 60.98 mdps over a ±2000 dps span — in rad/s. Assuming the chip's ±500 dps sensitivity
-/// (17.5 mdps/LSB) here made every rate read 3.5× too small: measured against the fused
-/// quaternion over static→rotated→static plateaus the true factor is 3.50 ± 0.05 on all
-/// three axes, with no cross-axis mixing.
-const GYRO_RAD_PER_LSB: f64 = (1.0 / 16.4) * std::f64::consts::PI / 180.0;
+/// Replacement board: diagram's 17.5 mdps/LSB, supported by three-axis internal
+/// gyro/quaternion checks. The former board's 1/16.4 coefficient does not apply.
+const GYRO_RAD_PER_LSB: f64 = 0.0175 * std::f64::consts::PI / 180.0;
 
 /// Decodes the board's block into [`ImuData`].
 ///
@@ -77,14 +74,9 @@ impl Default for SflpDecoder {
 }
 
 impl SflpDecoder {
-    /// The `zero3` robot's mount: the board is mounted so that trunk = `[+raw_z, +raw_y, −raw_x]`,
-    /// a +90° rotation about Y.
-    pub const DEFAULT_MOUNT: [f64; 4] = [
-        std::f64::consts::FRAC_1_SQRT_2,
-        0.0,
-        std::f64::consts::FRAC_1_SQRT_2,
-        0.0,
-    ];
+    /// Measured on this zero3: trunk = `[+sensor_z, -sensor_x, -sensor_y]`.
+    /// Confirmed by whole-trunk pitch, roll and yaw checks on 2026-11-29.
+    pub const DEFAULT_MOUNT: [f64; 4] = [0.5, -0.5, 0.5, -0.5];
 
     /// The `beta` robot's mount: the power board lies flat, its axes already the trunk's
     /// (`x` forward, `y` left, `z` up). Read off a beta standing straight (2026-10-06): under

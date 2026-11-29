@@ -3,15 +3,14 @@
 //! Everything between [`RobotIo::read`] and [`RobotIo::write`] is pure computation over
 //! plain data, which is what makes the loop testable without a robot.
 //!
-//! [`Sensors`] carries joints *and* IMU together because that is what the hardware does:
-//! the IMU board sits on the Dynamixel bus and is fetched in the same transaction as the
-//! servos. A trait that split them would invent a distinction the bus does not have, and
-//! would double the bus traffic to honour it.
+//! [`Sensors`] carries a complete successful tick: the Protocol 1 IMU and Protocol 2
+//! servos are fetched sequentially on the same bus. Either transaction failing makes
+//! the tick fail rather than publishing an apparently fresh partial measurement.
 
 use crate::imu::ImuData;
 use crate::model::NUM_JOINTS;
 
-/// One atomic sample of the robot.
+/// One complete tick sample of the robot (sequential device transactions).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sensors {
     /// Joint angles in radians, indexed as [`crate::model::JOINT_NAMES`].
@@ -113,7 +112,7 @@ pub struct ImuStale {
 }
 
 pub trait RobotIo {
-    /// One transaction: joints and IMU together.
+    /// One complete read cycle: joints and IMU together.
     fn read(&mut self) -> Result<Sensors>;
     fn write(&mut self, targets: &JointTargets) -> Result<()>;
 

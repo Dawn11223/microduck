@@ -1,0 +1,30 @@
+Replacement IMU integration on this zero3
+
+Measured board: ID200, 1Mbps, Protocol1-compatible PING/READ. Live block is
+56/15 bytes; 124/12 stayed constant during whole-trunk pitch, roll and yaw.
+Gyro int16 LE at 17.5 mdps/LSB; half quaternion XYZ at bytes6..11;
+counter at byte12, firmware status at13, reserved14. Full firmware source
+and exact status-byte semantics are unavailable; no firmware writes were made.
+Installed mapping: trunk=[sensorZ,-sensorX,-sensorY], mount wxyz=[.5,-.5,.5,-.5].
+
+Known issue intentionally deferred by the operator:
+Positive-w reconstruction from half XYZ exhibited repeatable errors near w=0.
+Two right-yaw excursions (~150 degrees, manual) plus their returns crossed the
+region four times; all four showed quaternion/gyro disagreement. Worst 20ms:
+quat step8.049deg vs gyro magnitude integral estimate0.530deg, gravity5.320deg.
+Valid checksums and normal sample counters; median3 still allowed3.723deg steps.
+This does not establish a failed IMU chip or explain all earlier walking falls.
+Do not describe this integration as fixing that reconstruction problem.
+
+Detailed source data and audit records are in the workspace diagnostics folder:
+20261129-new-imu-yaw-repeat1-findings.txt and
+20261129-new-imu-whole-yaw-repeat1-mount-audit.json.
+
+Regression evidence on e7892b9 (old implementation): 102 duck-control tests
+passed; the two replacement tests failed as intended. Old P2 ping began
+FF FF FD 00 C8 03; old gyro produced3.1926754rad/s instead of0.91629785rad/s.
+The earlier 4965ba7 run had a test-call compile error and is not RED evidence.
+
+Deployment verification must use the read-only imu-observation-check example
+with robotd stopped. It invokes the production IO, decoder and Observation::build
+with zero command/previous-action, without loading a policy or writing devices.
