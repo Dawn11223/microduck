@@ -38,10 +38,10 @@ second port:
   v2 board    5 servos             5 servos           5 servos
 ```
 
-The IMU is `id 200` and is read in the *same* `sync_read` as the servos, because that is what
-the hardware does: the v2 board sits on the Dynamixel bus and serves an on-chip SFLP
-quaternion out of the same register block the servos answer at. One board, one code path, no
-IMU abstraction. It is listed first in the id vector so it answers before the servo burst.
+This duck now uses a replacement IMU at `id 200`, 1Mbps, with Protocol1-compatible
+PING/READ at address56/15 bytes. Each tick reads it first, then reads the fifteen
+Protocol2 servos at124/12. Both transactions share one UART and execute sequentially;
+the IMU is never included in a Protocol2 sync-read ID list.
 
 **One owner at a time; tty exclusivity alone does not enforce it.** `serialport` sets `TIOCEXCL`, which
 turns a second *unprivileged* open into `EBUSY` — but `robotd.service` runs as root, because
@@ -148,7 +148,7 @@ targets and none of them can send one. That is the borrow checker, not a convent
 transactions per tick, plus a third once a second:
 
 ```text
-read()          one fast sync_read · IMU board + 15 servos · regs 124–136   (§2.1)
+read()          P1 READ56 IMU, then P2 sync_read124 · 15 servos   (§2.1)
 decide          observation → policy → targets → clamp                 (§2.2–§2.4)
 write()         one sync_write     · goal positions
 publish         atomics always; a state frame only if someone subscribed     (§4.1)
@@ -162,7 +162,7 @@ Where the data goes, once per period:
 
 ```text
   Dynamixel bus
-       │  one fast sync_read: IMU board + 15 servos, one transaction
+       │  P1 IMU READ, then P2 servo sync_read (same UART)
        ▼
    Sensors ──────────┬──────────────────────► safety.observe ──► fallen? (debounced)
    joints, IMU       │
@@ -262,7 +262,7 @@ intended:
 
 ### 2.1 The bus layer and `RobotIo`
 
-A thin layer over `rustypot`: open, one combined fast `sync_read`, `sync_write` goal positions,
+A thin layer over `rustypot`: open, sequential P1 IMU READ and P2 servo `sync_read`, `sync_write` goal positions,
 torque enable, gains, the slow sensor read, and the startup register check. Written fresh
 rather than lifted, but **the numbers are borrowed from the runtime**, each with a comment
 saying so:
@@ -352,34 +352,27 @@ A silent servo does not produce a short answer: `rustypot`'s `sync_read` waits f
 fails the whole transaction if one does not reply. So both reads are all-or-nothing, and the
 caller keeps its previous sample rather than treating one miss as news.
 
-**Every sync read is a fast sync read** (protocol 2.0 instruction 0x8A), enabled once on the
-controller so the tick's combined read, the slow read and the startup position read all use it
-without naming it. The instruction packet is a plain sync read's; what changes is the answer.
-Instead of sixteen status packets, each with its ten-byte protocol 2.0 header and each preceded
-by that device's turnaround, the devices append their blocks to **one** status packet from the
-broadcast id. The bus turns around once per tick rather than sixteen times, which is the same
-cost `return_delay_time = 0` above exists to hold down — the register check still matters,
-because every other transaction on this bus is an ordinary one that pays it per device.
+**Protocol2 sync reads may use fast sync read** (0x8A), controlled by
+`bus.fast_sync_read`. It applies only to servos; their firmware must support it.
+The replacement Protocol1 IMU does not need this instruction. Its separate READ
+uses a cloned descriptor with a4ms per-read timeout, while servo reads retain
+30ms. A missing, invalid, short or error-status IMU reply fails the complete tick
+and enters existing dropped-read handling; it is never substituted with upright.
+The clone is not a separate open or reader thread, and closes with the servo
+handle before a factory-baud reopen.
 
-It is the same all-or-nothing shape, for a new reason: the blocks arrive in one packet, so a
-device whose firmware does not implement 0x8A simply does not answer and the read times out
-rather than coming back short. **XL330 firmware must be v46 or newer**, and the `imu_to_dxl`
-board — `id 200`, the first block in the tick's read — has to implement it too.
+Replacement IMU measurement bytes0..5 are int16 LE gyro at17.5mdps/LSB;
+bytes6..11 are half XYZ with positive w reconstructed. Byte12 is a sample
+counter,13 an incompletely documented firmware status,14 reserved. Staleness
+includes all15 bytes so unchanged orientation with an advancing counter is fresh.
+For this zero3, measured trunk=[sensorZ,-sensorX,-sensorY]; Beta retains its mount.
+The prior board's 1/16.4 gyro coefficient and address124 path are removed.
 
-That is firmware, not software, and it is the one thing on this bus the daemon cannot talk its
-way out of — so it is `bus.fast_sync_read`, **on by default**, rather than a constant. Off, every
-sync read is a plain one and the robot behaves exactly as it did before the instruction was used
-at all; `open_bus` says so once in the journal, because otherwise a robot running the slow path
-is indistinguishable from a slow robot.
-
-The default is the brave one because getting it wrong is unambiguous rather than subtle. A device
-that does not implement 0x8A does not answer at all, so *every* read times out — not some of them
-returning something plausible. The loop reports bus drops from its first tick, `min_achieved_hz`
-(§3.4) sees an unhealthy robot, and a release that turned this on against firmware that cannot do
-it rolls itself back. A robot that predates the firmware needs one key set, once, by whoever
-notices; there is no version negotiation here and no probe at startup, because a device that does
-not answer looks exactly like one that is unpowered and a probe would have to tell those apart
-before it could say anything useful.
+The w≈0 reconstruction anomaly remains unresolved and recorded in
+`docs/project/2026-11-29-replacement-imu.txt`. The `imu-observation-check` example
+can verify production IO and the actual61-element observation builder with
+robotd stopped, no policy loaded and no device writes. Diagnostic schema2
+records full15-byte IMU reads separately and labels each logical raw slot's address.
 
 **Board temperature is a third source, and not on the bus at all.** The hottest of the SoC's
 thermal zones, read from `sysfs` in the same once-a-second sample (`robotd/src/soc.rs`). It

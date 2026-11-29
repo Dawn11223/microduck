@@ -30,6 +30,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut ok = 0;
     let mut errors = 0;
     while start.elapsed() < Duration::from_secs(seconds) {
+        let guard = std::path::Path::new("/sys/fs/cgroup/system.slice/robotd.service/cgroup.procs");
+        if guard.exists() && !std::fs::read_to_string(guard)?.trim().is_empty() {
+            return Err("robotd started; releasing the UART".into());
+        }
         if let Some(left) = deadline.checked_duration_since(Instant::now()) {std::thread::sleep(left);}
         duck_control::diagnostic::begin_tick(duck_control::diagnostic::now_ns());
         let began = Instant::now();

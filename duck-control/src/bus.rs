@@ -66,7 +66,7 @@ const IDENTITY_LEN: u8 = 7;
 /// `present_input_voltage` counts 0.1 V each.
 const VOLTS_PER_COUNT: f64 = 0.1;
 
-/// A healthy 16-device read completes well inside this. Capping it means a missing device
+/// A healthy 15-servo read completes well inside this. Capping it means a missing device
 /// costs a bounded hiccup rather than stalling the loop on the serial driver's default.
 const READ_TIMEOUT: Duration = Duration::from_millis(30);
 /// Per-read timeout for the small IMU reply; do not copy the diagnostic 100ms wait
@@ -629,25 +629,10 @@ impl DynamixelIo {
     }
 }
 
-/// The serial port at `baud`, wrapped in a Protocol 2 controller.
-///
-/// `with_fast_sync_read` routes every `sync_read_*` through instruction 0x8A, so it covers
-/// the tick's combined read, [`RobotIo::slow_sensors`] and [`DynamixelIo::present_positions`]
-/// without any of them naming it. The saving is a packet header and a turnaround — the
-/// device's `return_delay_time`, which [`EXPECTED_REGISTERS`] pins low precisely because it
-/// is paid per device — for each of the sixteen devices on the bus.
-///
-/// It is all or nothing: one status packet carries every block, so a device whose firmware
-/// does not implement 0x8A does not answer and the whole read times out. That is the same
-/// shape of failure a silent servo already causes on a plain sync read, and the tick coasts
-/// over a dropped read either way. XL330 firmware needs to be v46 or newer, and the
-/// `imu_to_dxl` board is `id 200` on this bus and has to implement it too — which is a
-/// property of a robot's hardware and the reason `fast_sync_read` is a setting at all rather
-/// than something this code decides.
-///
-/// Nothing here probes for support. A device that does not answer looks exactly like one that
-/// is unpowered, and a startup probe would have to tell those apart to say anything useful —
-/// so the answer is a key someone turns off, not a guess this code makes every boot.
+/// Open the UART once. Protocol2 servo control owns the original descriptor;
+/// a duplicated descriptor with its own short read timeout serves Protocol1 IMU
+/// transactions. Calls are sequential. Both descriptors must close before a baud
+/// change. `fast_sync_read` only applies to the fifteen Protocol2 servos.
 fn open_controller(port: &str, baud: u32, fast_sync_read: bool) -> Result<(Xl330Controller, Box<dyn serialport::SerialPort>)> {
     let serial = serialport::new(port, baud)
         .timeout(READ_TIMEOUT)
