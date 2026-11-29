@@ -253,6 +253,26 @@ const _: () = assert!(NUM_JOINTS > 0);
 mod tests {
     use super::*;
 
+    #[test]
+    fn replacement_imu_produces_upright_observation_and_physical_rates() {
+        // Sensor XYZ = [-0.5,+0.5,-0.5], w=+0.5: independently known
+        // upright mount. Raw rates [+1000,-2000,+3000] counts correspond
+        // to trunk [+52.5,+17.5,+35.0] deg/s on the replacement board.
+        let raw = [0xe8, 0x03, 0x30, 0xf8, 0xb8, 0x0b,
+                   0x00, 0xb8, 0x00, 0x38, 0x00, 0xb8];
+        let mut decoder = SflpDecoder::default();
+        decoder.decode(&raw);
+        decoder.decode(&raw);
+        let imu = decoder.decode(&raw);
+        let obs = crate::obs::Observation::build(
+            &imu, &crate::model::DEFAULT_POSITION, &[0.; NUM_JOINTS],
+            &[0.; crate::obs::ACTION_LEN], &crate::obs::Command::default());
+        let expected = [0.91629786_f32, 0.30543262, 0.61086524, 0., 0., -1.];
+        for (got, want) in obs.as_slice()[..6].iter().zip(expected) {
+            assert!((got-want).abs() < 1e-6, "got {got}, want {want}");
+        }
+    }
+
     /// Half-precision decoding is hand-rolled, so pin the cases that matter: zero, one,
     /// a negative, and a subnormal. A wrong exponent bias here silently tilts the horizon.
     #[test]

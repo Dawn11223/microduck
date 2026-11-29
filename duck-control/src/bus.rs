@@ -986,6 +986,30 @@ impl RobotIo for DynamixelIo {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn replacement_imu_answers_protocol1_ping_on_the_shared_port() {
+        use std::io::{Read, Write};
+        use serialport::SerialPort;
+        let (mut master, slave) = serialport::TTYPort::pair().unwrap();
+        let name = slave.name().unwrap();
+        drop(slave);
+        let mut io = DynamixelIo::open(&name, false).unwrap();
+        master.set_timeout(Duration::from_secs(1)).unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut request = [0; 6];
+            master.read_exact(&mut request).unwrap();
+            if request == [0xff, 0xff, 200, 2, 1, 0x34] {
+                master.write_all(&[0xff, 0xff, 200, 2, 0, 0x35]).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            request
+        });
+        let answered = io.imu_answers().unwrap_or(false);
+        let request = peer.join().unwrap();
+        assert!(answered, "replacement IMU did not answer; transmitted {request:?}");
+    }
+
     /// One silent servo is the only case a swap can be inferred from. With two silent there is
     /// no telling which the fresh servo replaces, and guessing would flash a leg joint as a neck
     /// joint; with none silent a stray fresh servo is nobody's replacement.
