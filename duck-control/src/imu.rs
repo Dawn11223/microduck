@@ -266,6 +266,7 @@ mod tests {
         let imu = decoder.decode(&raw);
         let obs = crate::obs::Observation::build(
             &imu, &crate::model::DEFAULT_POSITION, &[0.; NUM_JOINTS],
+            &crate::model::DEFAULT_POSITION,
             &[0.; crate::obs::ACTION_LEN], &crate::obs::Command::default());
         let expected = [0.91629786_f32, 0.30543262, 0.61086524, 0., 0., -1.];
         for (got, want) in obs.as_slice()[..6].iter().zip(expected) {
