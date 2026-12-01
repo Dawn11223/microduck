@@ -354,11 +354,23 @@ pub fn homing_offset(id: u8) -> i32 {
         // A reversed joint cannot be fixed by an offset — `H` only shifts the coordinate. The
         // observation and the action would both have been mirrored, which is exactly the class
         // of fault the leg remap in [`JOINT_IDS`] turned out to be.
-        30 => 2,   // mouth        (was neck_pitch's home value; re-based −228)
-        31 => -2,  // head_yaw     (re-based −228)
-        32 => 2,   // head_roll    (unchanged: 2048 on both sides)
-        33 => 2,   // head_pitch   (re-mounted and re-folded; was +450)
-        34 => 109, // neck_pitch   (re-mounted, re-folded, then onto the official stance)
+        // The head was measured the same way on the same tray (it has a head cradle, so the
+        // neck and head links sit collinear at the model's zero). 33 was +2 → −165 and 34 was
+        // +109 → −133. That last one matters: +109 came from a fold done with the head held at
+        // the stance and torque on, so it carried the head's ~96-count load sag as if it were
+        // mounting error. At the zero pose the correct offsets are −165 and −133, i.e. the old
+        // table had the head 242 counts (21 deg) off on the neck and 167 (14.6 deg) on the head
+        // pitch. 32 came out at +2, unchanged — the roll was already right, which is a small
+        // cross-check that the cradle really is holding the model's zero pose rather than
+        // some other angle.
+        //
+        // 30 mouth is deliberately left at +2: the model has no zero reference for it and the
+        // policy neither observes nor commands it (obs.rs and Action drop MOUTH_INDEX).
+        30 => 2,    // mouth        (not calibrated: no zero reference in the model)
+        31 => 32,   // head_yaw
+        32 => 2,    // head_roll    (unchanged)
+        33 => -165, // head_pitch
+        34 => -133, // neck_pitch
         _ => 0,
     }
 }
