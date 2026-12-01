@@ -229,9 +229,12 @@ impl ImpactGuard {
 /// this one, which carries its own measured table. See [`homing_offset`].
 pub const KNEE_HOMING_OFFSET: i32 = -512;
 
-/// Right and left knee: the IDs the factory rig parked at −45°. Retained for reference; the
-/// measured table in [`homing_offset`] does not branch on them. On this machine the knees are
-/// IDs 22 and 12 (left, right) — see the 2026-11-24 leg re-order in [`crate::JOINT_IDS`].
+/// Right and left knee: the IDs the factory rig parked at −45°.
+///
+/// **These are the official wiring's IDs, and this machine's knees are not on them** — see the
+/// 2026-12-01 entry in [`homing_offset`]. On this duck the knees are 12 (right) and 22 (left),
+/// and 22 is the one that still reads ≈ −512. Kept as the factory reference the zero-pose
+/// calibration is checked against, not as a statement about this robot.
 pub const KNEE_IDS: [u8; 2] = [13, 23];
 
 /// The `homing_offset` a servo should hold, asserted alongside [`EXPECTED_REGISTERS`]. It is
@@ -295,27 +298,44 @@ pub fn homing_offset(id: u8) -> i32 {
         // 83.6 / 0.0 / 117.1). The 108 counts were a stale fold, not load sag: a sagging joint
         // draws current, and this one read 0 mA.
         //
-        // **ID 13 is −25 by the operator's explicit instruction (2026-11-25), against measured
-        // evidence that it is wrong.** Recorded here so nobody later reads this table as
-        // calibrated. The measurements: with the legs verified at the nominal stance by forward
-        // kinematics, servo 13's raw position (Present − H) is 3279 counts. At H = −25 that puts
-        // Present at 3254, i.e. **+907 counts (+78.2 deg) away from HOME**, and the policy's
-        // joint-position observation (`obs[6..20]` is `present − home`) will report that 78 deg
-        // on every tick. The value it replaces, −928, put the same stance 4 counts from HOME.
-        // The operator's reasoning was that re-fitting the horn by 90 degrees should let the
-        // −1049 fold land inside ±1024 and leave +25; the re-fit actually moved the zero by
-        // 117 counts, not 1024, which is why −928 was already correct. See
-        // 板端配置变更记录 §36.2 for the full trace and how to revert.
-        10 => 85,   // left_hip_yaw
-        11 => 10,   // left_hip_roll    (re-dialled from the operator's stance)
-        12 => 560,  // right_knee
-        13 => -25,  // right_hip_pitch  (operator instruction; 78.2 deg off HOME -- see above)
-        14 => -2,   // left_ankle
-        20 => 30,   // right_hip_yaw
-        21 => 1,    // right_hip_roll   (re-dialled from the operator's stance)
-        22 => -495, // left_knee
-        23 => -81,  // left_hip_pitch   (re-dialled from the operator's stance)
-        24 => 113,  // right_ankle      (re-folded 2026-11-25; was +5)
+        // **Zero-pose calibration, 2026-12-01.** The values below were replaced wholesale.
+        // Everything above this point was folded against the *stance* pose with torque on, so
+        // it mixed three error sources into one number: the assembly error we actually want,
+        // the load sag (servo 34 sat ~+95 counts off while carrying the head at kp = 200), and
+        // whatever the pose itself contributed (hip pitch is −26 deg in the stance, so a stance
+        // fold carries ±300 counts that have nothing to do with the mounting).
+        //
+        // The legs are now measured the way `jackwuwei/microduck-tools` does it, which is the
+        // only way the three separate out: servos relaxed, the duck in its own 3D-printed
+        // zero-pose tray (legs straight, toes forward, feet square to the shanks), and twelve
+        // samples per joint with a rejection gate. Spread across the twelve was 0–1 counts on
+        // every joint, against ±65 counts when the same joint is held by hand.
+        //
+        //     H = H_old + (2048 − mean_present)
+        //
+        // Each write was read back: Present = 2048 ± 0 on all ten.
+        //
+        // The result independently confirms [`crate::JOINT_IDS`]. Under the factory convention
+        // the hip pitches sit at H ≈ 0 and the knees at [`KNEE_HOMING_OFFSET`] = −512; measured
+        // here the two hip pitches came out +28 / −26 and the two knees +562 / −542. Read 12
+        // and 13 as hip pitch and knee the other way round and that pattern collapses. Servo 12
+        // is a knee whose horn is seated ~95 deg from the factory knee position — legal once
+        // folded (+562), but it is why its offset is nowhere near −512.
+        //
+        // The head chain was **not** re-measured: the tray only holds the legs, and the neck
+        // and head need a hand. §39 of 板端配置变更记录 has the procedure; until then 34 keeps
+        // the +109 that came out of a stance fold, which is very likely ~9 deg of load sag
+        // rather than mounting error.
+        10 => -49,  // left_hip_yaw
+        11 => -23,  // left_hip_roll
+        12 => 562,  // right_knee       (horn ~95 deg off the factory knee seat)
+        13 => 28,   // right_hip_pitch
+        14 => 79,   // left_ankle
+        20 => 25,   // right_hip_yaw
+        21 => 19,   // right_hip_roll
+        22 => -542, // left_knee
+        23 => -26,  // left_hip_pitch
+        24 => -36,  // right_ankle
         // Head chain: IDs are wired differently from the official build — see [`JOINT_IDS`].
         //
         // **Both pitch joints were mounted backwards** (found 2026-11-24 with
