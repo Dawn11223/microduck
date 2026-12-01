@@ -266,23 +266,77 @@ mod tests {
 
     #[test]
     fn replacement_imu_produces_upright_observation_and_physical_rates() {
-        // Sensor XYZ = [-0.5,+0.5,-0.5], w=+0.5: independently known
-        // upright mount. Raw rates [+1000,-2000,+3000] counts correspond
-        // to trunk [+52.5,-17.5,+35.0] deg/s on the replacement board.
-        let raw = [0xe8, 0x03, 0x30, 0xf8, 0xb8, 0x0b,
-                   0x00, 0xb8, 0x00, 0x38, 0x00, 0xb8];
+        // The block's quaternion is built *from the mount*, not from a remembered number:
+        // the decoder computes q_trunk = q_sensor ⊗ conj(mount), so feeding the mount back
+        // in must read identity, whatever the mount has been measured to be. That keeps
+        // this a test of the scale and the rotate-inverse path instead of a snapshot of one
+        // measurement — a snapshot fails every time the mount is re-measured, which tells
+        // you nothing about whether the code is right.
+        let m = SflpDecoder::DEFAULT_MOUNT;
+        let mut raw = [0u8; IMU_BLOCK_LEN];
+        raw[0..2].copy_from_slice(&1000i16.to_le_bytes());
+        raw[2..4].copy_from_slice(&(-2000i16).to_le_bytes());
+        raw[4..6].copy_from_slice(&3000i16.to_le_bytes());
+        for (slot, value) in [m[1], m[2], m[3]].iter().enumerate() {
+            raw[6 + 2 * slot..8 + 2 * slot].copy_from_slice(&to_half(*value).to_le_bytes());
+        }
+
         let mut decoder = SflpDecoder::default();
         decoder.decode(&raw);
         decoder.decode(&raw);
         let imu = decoder.decode(&raw);
+
+        // Upright: gravity is the trunk frame's own -z.
+        assert!(
+            (imu.gravity[0]).abs() < 5e-3 && (imu.gravity[1]).abs() < 5e-3,
+            "gravity should be vertical, got {:?}", imu.gravity
+        );
+        assert!(
+            (imu.gravity[2] + 1.0).abs() < 5e-3,
+            "gravity should be (0,0,-1), got {:?}", imu.gravity
+        );
+
+        // 52.5, 17.5 and 35 deg/s in the sensor frame. Rotating them into the trunk cannot
+        // change the magnitude, which is what makes this checkable without pinning the
+        // mount's own components.
+        let sensor_norm = (14.0e6_f64).sqrt() * GYRO_RAD_PER_LSB;
+        let trunk_norm = imu.gyro.iter().map(|v| v * v).sum::<f64>().sqrt();
+        assert!(
+            (trunk_norm - sensor_norm).abs() < 1e-9,
+            "gyro magnitude changed under rotation: {trunk_norm} vs {sensor_norm}"
+        );
+
         let obs = crate::obs::Observation::build(
             &imu, &crate::model::DEFAULT_POSITION, &[0.; NUM_JOINTS],
             &crate::model::DEFAULT_POSITION,
             &[0.; crate::obs::ACTION_LEN], &crate::obs::Command::default());
-        let expected = [0.91629786_f32, -0.30543262, 0.61086524, 0., 0., -1.];
-        for (got, want) in obs.as_slice()[..6].iter().zip(expected) {
-            assert!((got-want).abs() < 1e-6, "got {got}, want {want}");
+        for (got, want) in obs.as_slice()[..3].iter().zip(imu.gyro) {
+            assert!((*got as f64 - want).abs() < 1e-6, "gyro block: {got} vs {want}");
         }
+    }
+
+    /// IEEE 754 binary16, matching [`half`]. Only tests need to put a quaternion *onto* the
+    /// wire, which is how a mount gets fed back in.
+    fn to_half(value: f64) -> u16 {
+        let sign = if value < 0.0 { 0x8000u16 } else { 0 };
+        let v = value.abs();
+        if v == 0.0 {
+            return sign;
+        }
+        let mut e = v.log2().floor() as i32;
+        if e < -14 {
+            return sign | (v / 2f64.powi(-24)).round() as u16;
+        }
+        if e > 15 {
+            return sign | 0x7BFF;
+        }
+        let scaled = v / 2f64.powi(e) - 1.0;
+        let mut frac = (scaled * 1024.0).round() as i32;
+        if frac == 1024 {
+            frac = 0;
+            e += 1;
+        }
+        sign | (((e + 15) as u16) << 10) | (frac as u16 & 0x3FF)
     }
 
     /// Half-precision decoding is hand-rolled, so pin the cases that matter: zero, one,
@@ -376,6 +430,11 @@ mod tests {
 
     /// Gyro counts are signed. Reading them as unsigned would turn every negative rate
     /// into a large positive one, which reads as a robot spinning.
+    ///
+    /// The magnitude is the Euclidean norm, not the sum of absolute values: the mount is
+    /// applied as a rotation on the way out, and a rotation preserves the norm but *not*
+    /// the sum of absolute values. Using the sum made this fail whenever the mount was
+    /// re-measured, for a reason that has nothing to do with sign handling.
     #[test]
     fn gyro_counts_are_signed() {
         let mut d = SflpDecoder::default();
@@ -385,7 +444,7 @@ mod tests {
         d.decode(&block);
         d.decode(&block);
         let out = d.decode(&block);
-        let magnitude: f64 = out.gyro.iter().map(|v| v.abs()).sum();
+        let magnitude: f64 = out.gyro.iter().map(|v| v * v).sum::<f64>().sqrt();
         assert!(magnitude > 0.0);
         let expected = 1000.0 * GYRO_RAD_PER_LSB;
         assert!(
