@@ -315,27 +315,35 @@ pub fn homing_offset(id: u8) -> i32 {
         //
         // Each write was read back: Present = 2048 ± 0 on all ten.
         //
+        // **Writing an offset reboots the servo, and a rebooted servo is released**, so the leg
+        // settles a few counts and the next read no longer sits at 2048. The table below is the
+        // *fixed point*: measured, written, allowed to settle, measured again, and the second
+        // measurement asked for no change at all. A single pass would have left up to 54 counts
+        // (4.8 deg) on the right knee — the same size as the error this whole exercise removes.
+        //
         // The result independently confirms [`crate::JOINT_IDS`]. Under the factory convention
         // the hip pitches sit at H ≈ 0 and the knees at [`KNEE_HOMING_OFFSET`] = −512; measured
-        // here the two hip pitches came out +28 / −26 and the two knees +562 / −542. Read 12
+        // here the two hip pitches came out −22 / −20 and the two knees +508 / −503. Read 12
         // and 13 as hip pitch and knee the other way round and that pattern collapses. Servo 12
         // is a knee whose horn is seated ~95 deg from the factory knee position — legal once
-        // folded (+562), but it is why its offset is nowhere near −512.
+        // folded (+508), but it is why its offset is nowhere near −512.
         //
-        // The head chain was **not** re-measured: the tray only holds the legs, and the neck
-        // and head need a hand. §39 of 板端配置变更记录 has the procedure; until then 34 keeps
-        // the +109 that came out of a stance fold, which is very likely ~9 deg of load sag
-        // rather than mounting error.
-        10 => -49,  // left_hip_yaw
-        11 => -23,  // left_hip_roll
-        12 => 562,  // right_knee       (horn ~95 deg off the factory knee seat)
-        13 => 28,   // right_hip_pitch
-        14 => 79,   // left_ankle
-        20 => 25,   // right_hip_yaw
-        21 => 19,   // right_hip_roll
-        22 => -542, // left_knee
-        23 => -26,  // left_hip_pitch
-        24 => -36,  // right_ankle
+        // The head went through the same tray, which has a cradle for it, so the neck and head
+        // links sit collinear at the model's zero. 33 was +2 → −165 and 34 was +109 → −133: the
+        // +109 came from a stance fold done with the head held and torque on, so it carried the
+        // head's ~96-count load sag as if it were mounting error, leaving the neck 21 deg from
+        // zero. 32 came out at +2, unchanged, which is a small cross-check that the cradle
+        // really holds the model's zero pose rather than some other angle.
+        10 => -26,  // left_hip_yaw
+        11 => -22,  // left_hip_roll
+        12 => 508,  // right_knee       (horn ~95 deg off the factory knee seat)
+        13 => -22,  // right_hip_pitch
+        14 => 86,   // left_ankle
+        20 => 2,    // right_hip_yaw
+        21 => 24,   // right_hip_roll
+        22 => -503, // left_knee
+        23 => -20,  // left_hip_pitch
+        24 => -41,  // right_ankle
         // Head chain: IDs are wired differently from the official build — see [`JOINT_IDS`].
         //
         // **Both pitch joints were mounted backwards** (found 2026-11-24 with
