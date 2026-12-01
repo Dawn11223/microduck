@@ -75,8 +75,27 @@ impl Default for SflpDecoder {
 
 impl SflpDecoder {
     /// Measured on this zero3: trunk = `[+sensor_z, -sensor_x, -sensor_y]`.
-    /// Confirmed by whole-trunk pitch, roll and yaw checks on 2026-11-29.
-    pub const DEFAULT_MOUNT: [f64; 4] = [0.5, -0.5, 0.5, -0.5];
+    /// Confirmed by whole-trunk pitch, roll and yaw checks on 2026-11-29, then
+    /// **re-measured on 2026-12-01 after the zero-pose calibration** — see below.
+    ///
+    /// The 11-29 value was `[0.5, -0.5, 0.5, -0.5]`, and it carried ~6.4 deg of error
+    /// because it was measured against the *old* homing offsets: the mount fit compares
+    /// the MJCF's idea of gravity (from the measured joint angles) with the IMU's, so any
+    /// joint-zero error goes straight into the mount. On 11-29 the stance the joints
+    /// described was physically 18.8 mm fore-aft and not level; on 12-01 the zero-pose
+    /// tray calibration removed that, and the same comparison then read 6.4 deg.
+    ///
+    /// Measured with `duck-imumount rec/solve`: the duck standing on both soles, twelve
+    /// samples, turned 180 deg in place and twelve more. Averaging the two headings
+    /// cancels the table's own tilt (the two groups read 7.03 and 5.76 deg, so that tilt
+    /// was only 0.64 deg). Soles were 2.4 deg apart and 0.2 mm from coplanar, and the
+    /// tool's self-check — that `DEFAULT_POSITION` must come out exactly level — passed.
+    ///
+    /// Why it matters: a mount error of this size tells the policy the trunk is leaning
+    /// when it is flat, so it corrects a lean that does not exist on every tick. That is
+    /// the failure the policy showed on 12-01: targets growing to +-190 deg, current
+    /// 2 A, clamped at the actuator's travel, then a fall 70 s in.
+    pub const DEFAULT_MOUNT: [f64; 4] = [0.459536, -0.537871, 0.503112, -0.496387];
 
     /// The `beta` robot's mount: the power board lies flat, its axes already the trunk's
     /// (`x` forward, `y` left, `z` up). Read off a beta standing straight (2026-10-06): under
