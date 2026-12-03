@@ -74,28 +74,22 @@ impl Default for SflpDecoder {
 }
 
 impl SflpDecoder {
-    /// Measured on this zero3: trunk = `[+sensor_z, -sensor_x, -sensor_y]`.
-    /// Confirmed by whole-trunk pitch, roll and yaw checks on 2026-11-29, then
-    /// **re-measured on 2026-12-01 after the zero-pose calibration** — see below.
+    /// This zero3's practical standard-standing reference, fitted on 2026-12-04.
+    /// Six independent placements (three per roughly opposite heading), equal weight,
+    /// define mean standing gravity as -Z while preserving every joint-zero parameter.
+    /// The additional rotation is left-composed with the previous mount, so attitude
+    /// and gyro axes receive the same correction rather than offsetting Euler displays.
     ///
-    /// The 11-29 value was `[0.5, -0.5, 0.5, -0.5]`, and it carried ~6.4 deg of error
-    /// because it was measured against the *old* homing offsets: the mount fit compares
-    /// the MJCF's idea of gravity (from the measured joint angles) with the IMU's, so any
-    /// joint-zero error goes straight into the mount. On 11-29 the stance the joints
-    /// described was physically 18.8 mm fore-aft and not level; on 12-01 the zero-pose
-    /// tray calibration removed that, and the same comparison then read 6.4 deg.
-    ///
-    /// Measured with `duck-imumount rec/solve`: the duck standing on both soles, twelve
-    /// samples, turned 180 deg in place and twelve more. Averaging the two headings
-    /// cancels the table's own tilt (the two groups read 7.03 and 5.76 deg, so that tilt
-    /// was only 0.64 deg). Soles were 2.4 deg apart and 0.2 mm from coplanar, and the
-    /// tool's self-check — that `DEFAULT_POSITION` must come out exactly level — passed.
-    ///
-    /// Why it matters: a mount error of this size tells the policy the trunk is leaning
-    /// when it is flat, so it corrects a lean that does not exist on every tick. That is
-    /// the failure the policy showed on 12-01: targets growing to +-190 deg, current
-    /// 2 A, clamped at the actuator's travel, then a fall 70 s in.
-    pub const DEFAULT_MOUNT: [f64; 4] = [0.459536, -0.537871, 0.503112, -0.496387];
+    /// Two unused holdouts improved from 3.29/3.60 deg to 1.45/1.17 deg residual tilt.
+    /// This is accepted as a standing-zero convention, not absolute mounting metrology:
+    /// shared physical body lean can be absorbed, and the initial 1 deg goal was not met.
+    /// It does not calibrate yaw, gyro bias, temperature drift, or the near-zero-w issue.
+    pub const DEFAULT_MOUNT: [f64; 4] = [
+        0.4852275077697137,
+        -0.5127068178744514,
+        0.49231046090746483,
+        -0.5092311800054334,
+    ];
 
     /// The `beta` robot's mount: the power board lies flat, its axes already the trunk's
     /// (`x` forward, `y` left, `z` up). Read off a beta standing straight (2026-10-06): under
@@ -312,6 +306,44 @@ mod tests {
             &[0.; crate::obs::ACTION_LEN], &crate::obs::Command::default());
         for (got, want) in obs.as_slice()[..3].iter().zip(imu.gyro) {
             assert!((*got as f64 - want).abs() < 1e-6, "gyro block: {got} vs {want}");
+        }
+    }
+
+    /// Recorded XYZ from the two held-out standing placements on 2026-12-04. These
+    /// retain their measured residual lean: forcing them upright would fit the holdouts.
+    /// Signed synthetic gyro counts also catch applying the new frame to attitude only.
+    #[test]
+    fn standing_reference_replays_held_out_sensor_samples() {
+        let fixtures = [
+            (
+                [0xB837u16, 0x37CC, 0xB7E3],
+                [0.019595376463200646, -0.004505839586471853, -0.9997978388808844],
+            ),
+            (
+                [0xB7FDu16, 0xB825, 0x37AB],
+                [0.024842406671219064, -0.002209977335218234, -0.999688937035396],
+            ),
+        ];
+        for (xyz, expected_gravity) in fixtures {
+            let mut raw = [0u8; IMU_BLOCK_LEN];
+            for (slot, value) in [1000i16, -500, 250].iter().enumerate() {
+                raw[2 * slot..2 * slot + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            for (slot, value) in xyz.iter().enumerate() {
+                raw[6 + 2 * slot..8 + 2 * slot].copy_from_slice(&value.to_le_bytes());
+            }
+            let mut decoder = SflpDecoder::default();
+            decoder.decode(&raw);
+            decoder.decode(&raw);
+            let imu = decoder.decode(&raw);
+            for (got, expected) in imu.gravity.iter().zip(expected_gravity) {
+                assert!((got - expected).abs() < 1e-9, "gravity: {got} vs {expected}");
+            }
+            for (got, expected) in imu.gyro.iter().zip([
+                0.07694776867632341, -0.29864692317901476, 0.16532083953375934,
+            ]) {
+                assert!((got - expected).abs() < 1e-9, "gyro: {got} vs {expected}");
+            }
         }
     }
 
