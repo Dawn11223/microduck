@@ -334,16 +334,30 @@ pub fn homing_offset(id: u8) -> i32 {
         // head's ~96-count load sag as if it were mounting error, leaving the neck 21 deg from
         // zero. 32 came out at +2, unchanged, which is a small cross-check that the cradle
         // really holds the model's zero pose rather than some other angle.
-        10 => -26,  // left_hip_yaw
-        11 => -22,  // left_hip_roll
-        12 => 508,  // right_knee       (horn ~95 deg off the factory knee seat)
-        13 => -22,  // right_hip_pitch
-        14 => 86,   // left_ankle
-        20 => 2,    // right_hip_yaw
-        21 => 24,   // right_hip_roll
-        22 => -503, // left_knee
-        23 => -20,  // left_hip_pitch
-        24 => -41,  // right_ankle
+        //
+        // **Re-done on 2026-12-03 after re-fitting the right knee and the neck.** Those two
+        // had been taken apart, and a horn re-fitted 90 deg round moves the *shaft*, so their
+        // readings jumped ~1024 counts while the pose stayed the same. The first pass after the
+        // re-fit could not express that: it asked for +1529 on 12 and −1073 on 34, both outside
+        // the ±1024 the firmware honours. The re-fit was redone against a commanded shaft angle
+        // instead (`ducktune goto <id> 2048+H_old`, then fit the horn at the zero pose), and
+        // this pass is its result. All fourteen converged in one iteration: the second
+        // measurement asked for no change, spread 0–1 counts.
+        //
+        // Re-measured on the operator's own zero pose with forward kinematics alongside: the
+        // two feet came out at z = −105.1 and −104.9 mm against the model's −105.3, and 15.4 mm
+        // apart fore-aft. That check is what distinguishes "the reading says 2048" from "the
+        // duck is actually at the model's zero pose", and it is worth running every time.
+        10 => 5,    // left_hip_yaw
+        11 => -9,   // left_hip_roll
+        12 => 522,  // right_knee       (horn re-fitted 2026-12-03)
+        13 => -43,  // right_hip_pitch
+        14 => -10,  // left_ankle
+        20 => -25,  // right_hip_yaw
+        21 => -7,   // right_hip_roll
+        22 => -487, // left_knee
+        23 => 29,   // left_hip_pitch
+        24 => 109,  // right_ankle
         // Head chain: IDs are wired differently from the official build — see [`JOINT_IDS`].
         //
         // **Both pitch joints were mounted backwards** (found 2026-11-24 with
@@ -374,11 +388,17 @@ pub fn homing_offset(id: u8) -> i32 {
         //
         // 30 mouth is deliberately left at +2: the model has no zero reference for it and the
         // policy neither observes nor commands it (obs.rs and Action drop MOUTH_INDEX).
-        30 => 2,    // mouth        (not calibrated: no zero reference in the model)
-        31 => 32,   // head_yaw
-        32 => 2,    // head_roll    (unchanged)
-        33 => -165, // head_pitch
-        34 => -133, // neck_pitch
+        //
+        // Re-measured 2026-12-03 with the legs: 33 −165 → −7, 34 −133 → −39, 31 +32 → +40,
+        // 32 +2 → 0. The neck's 2026-12-01 value was −133, and the shaft moved a further
+        // ~1024 counts when that link was re-fitted (the first pass asked for −1073, well past
+        // the ±1024 limit), so this is the pose after the horn was re-seated against a commanded
+        // shaft angle rather than the same pose measured twice.
+        30 => 2,   // mouth        (not calibrated: no zero reference in the model)
+        31 => 40,  // head_yaw
+        32 => 0,   // head_roll
+        33 => -7,  // head_pitch
+        34 => -39, // neck_pitch   (horn re-fitted 2026-12-03)
         _ => 0,
     }
 }
