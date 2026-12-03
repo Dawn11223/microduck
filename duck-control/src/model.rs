@@ -394,11 +394,15 @@ pub fn homing_offset(id: u8) -> i32 {
         // ~1024 counts when that link was re-fitted (the first pass asked for −1073, well past
         // the ±1024 limit), so this is the pose after the horn was re-seated against a commanded
         // shaft angle rather than the same pose measured twice.
-        30 => 2,   // mouth        (not calibrated: no zero reference in the model)
-        31 => 40,  // head_yaw
-        32 => 0,   // head_roll
-        33 => -7,  // head_pitch
-        34 => -39, // neck_pitch   (horn re-fitted 2026-12-03)
+        //
+        // 34 was re-fitted a second time that evening (horn swapped again). Its reading moved
+        // 415 counts (−39 → −453, 36.5 deg), which is what a horn moved round the spline looks
+        // like; the offset absorbs it and nothing else in the chain moved.
+        30 => 2,    // mouth        (not calibrated: no zero reference in the model)
+        31 => 40,   // head_yaw
+        32 => 0,    // head_roll
+        33 => -7,   // head_pitch
+        34 => -453, // neck_pitch   (horn re-fitted twice on 2026-12-03)
         _ => 0,
     }
 }
