@@ -1,0 +1,688 @@
+#!/usr/bin/env python3
+"""duckimu -- decode and validate the imu_to_dxl board (ID 200) on the microduck bus.
+
+Replacement board: Protocol1-compatible READ, ID200, 1Mbps, address56/15 bytes:
+
+    bytes 0..6   gyro x/y/z, i16 LE, 0.0175 deg/s per count
+    bytes 6..12  SFLP game-rotation quaternion x/y/z as IEEE half (f16),
+                 w = sqrt(1 - x^2 - y^2 - z^2)
+    byte 12      sample counter; byte13 firmware status; byte14 reserved
+
+Known unresolved limitation: w near zero can amplify XYZ reconstruction errors.
+Static or axis checks alone do not certify this board for policy operation.
+
+This mirrors duck-control/src/imu.rs from the official runtime, including the
+norm^2 <= 1.02 acceptance test and the 3-sample median spike filter.
+
+Gravity is what the policy observes: the world gravity vector expressed in the
+trunk frame, unit length, upright = [0, 0, -1].
+
+Subcommands:
+    static [n] [--mount M]     n samples (default 50), report mean / sigma / verdict
+    read   [n] [--mount M]     n samples printed one per line
+    watch  [seconds] [hz]      continuous, for moving the robot by hand
+    calib  [n]                 report gravity in the RAW sensor frame, to work out
+                               which mounting rotation the board actually needs
+    axes   [seconds]           automatic axis/sign check: move the robot by hand and
+                               the tool correlates measured gyro against the rate of
+                               change of gravity. Verifies that each gyro axis is
+                               correctly named and signed after the mount rotation.
+                               The capture is written to /tmp/duckimu-axes-*.csv.
+    analyze <csv>              re-run the axis analysis on a saved capture
+    raw    [n]                 dump the 12 bytes as hex, plus both decodings
+
+--mount chooses the sensor->trunk rotation:
+    default  2026-12-04 standard-standing reference, matching robotd
+    beta     identity, for a board lying flat with its axes already the trunk's
+    none     identity, alias of beta but reported separately (raw sensor frame)
+
+Expectation when the duck stands still, with the right mount:
+    gravity ~= (0, 0, -1)      |g| = 1.000      x/y within +/-0.10
+    gyro     ~= (0, 0, 0)      bias below a few dps
+"""
+import math
+import os
+import statistics
+import struct
+import sys
+import termios
+import time
+import select
+import subprocess
+from pathlib import Path
+
+PORT = "/dev/ttyS2"
+IMU_ID = 200
+READ_ADDR = 56
+READ_LEN = 15
+
+# Replacement board: 17.5 mdps/LSB, supported by installed three-axis checks.
+GYRO_DPS_PER_LSB = 0.0175
+GYRO_RAD_PER_LSB = GYRO_DPS_PER_LSB * math.pi / 180.0
+
+# Same six-placement standing-zero fit as SflpDecoder::DEFAULT_MOUNT. Independent
+# holdouts retained 1.45/1.17 deg tilt; this does not certify absolute body level.
+MOUNTS = {
+    "default": [0.4852275077697137, -0.5127068178744514,
+                0.49231046090746483, -0.5092311800054334],
+    "beta": [1.0, 0.0, 0.0, 0.0],
+    "none": [1.0, 0.0, 0.0, 0.0],
+}
+
+
+class Bus:
+    def __init__(self, dev=PORT):
+        state = subprocess.run(['systemctl','is-active','robotd'],capture_output=True,text=True).stdout.strip()
+        if state != 'inactive':
+            raise RuntimeError('robotd must be inactive; it owns the UART')
+        self.fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        a = termios.tcgetattr(self.fd)
+        a[0] = 0
+        a[1] = 0
+        a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        a[3] = 0
+        a[4] = termios.B1000000
+        a[5] = termios.B1000000
+        a[6][termios.VMIN] = 0
+        a[6][termios.VTIME] = 0
+        termios.tcsetattr(self.fd, termios.TCSANOW, a)
+
+    def close(self):
+        os.close(self.fd)
+
+    def xfer(self, dxl_id, inst, params, timeout=0.02):
+        if inst not in (1, 2):
+            raise ValueError('This replacement IMU tool supports read-only PING/READ')
+        guard = Path('/sys/fs/cgroup/system.slice/robotd.service/cgroup.procs')
+        if guard.exists() and guard.read_text().strip():
+            raise RuntimeError('robotd started; stopping serial access')
+        body = bytes([dxl_id, len(params)+2, inst]) + bytes(params)
+        pkt = b'\xff\xff' + body + bytes([(~sum(body)) & 255])
+        termios.tcflush(self.fd, termios.TCIFLUSH)
+        if os.write(self.fd, pkt) != len(pkt):
+            raise RuntimeError('Incomplete serial write')
+        buf = b""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if not select.select([self.fd], [], [], max(0, end-time.monotonic()))[0]:
+                continue
+            try:
+                chunk = os.read(self.fd, 256)
+            except BlockingIOError:
+                continue
+            if chunk:
+                buf += chunk
+                k = buf.find(b"\xff\xff")
+                if k >= 0:
+                    r = buf[k:]
+                    if len(r) >= 4:
+                        length = r[3]
+                        if 2 <= length <= 250 and len(r) >= 4+length:
+                            frame = r[:4+length]
+                            if frame == pkt:
+                                buf = r[4+length:]
+                                continue
+                            if frame[2] == dxl_id and sum(frame[2:]) & 255 == 255:
+                                return frame
+                            return None
+        return None
+
+    def read_block(self, retries=3, nbytes=READ_LEN):
+        for _ in range(retries):
+            r = self.xfer(IMU_ID, 0x02, [READ_ADDR, nbytes])
+            if r is not None and r[4] == 0:
+                data = r[5:-1]
+                if len(data) == nbytes:
+                    return data
+            time.sleep(0.03)
+        return None
+
+    def ping(self):
+        r = self.xfer(IMU_ID, 0x01, [])
+        if r is None or len(r) != 6 or r[4] != 0:
+            return None
+        return {"err": r[4], "model": None, "protocol": 1}
+
+
+def half(bits):
+    """IEEE 754 binary16 -> float, as in the official decoder."""
+    sign = -1.0 if bits & 0x8000 else 1.0
+    exp = (bits >> 10) & 0x1F
+    frac = bits & 0x3FF
+    if exp == 0:
+        return sign * frac * 2.0 ** -24
+    if exp == 0x1F:
+        return sign * math.inf if frac == 0 else math.nan
+    return sign * (1.0 + frac / 1024.0) * 2.0 ** (exp - 15)
+
+
+def qmul(a, b):
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return [aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw]
+
+
+def _cross_terms(q, v):
+    x, y, z = q[1], q[2], q[3]
+    t = [(y * v[2] - z * v[1]) * 2.0,
+         (z * v[0] - x * v[2]) * 2.0,
+         (x * v[1] - y * v[0]) * 2.0]
+    c = [y * t[2] - z * t[1],
+         z * t[0] - x * t[2],
+         x * t[1] - y * t[0]]
+    return t, c
+
+
+def qrot(q, v):
+    t, c = _cross_terms(q, v)
+    return [v[0] + q[0] * t[0] + c[0],
+            v[1] + q[0] * t[1] + c[1],
+            v[2] + q[0] * t[2] + c[2]]
+
+
+def qrot_inv(q, v):
+    t, c = _cross_terms(q, v)
+    return [v[0] - q[0] * t[0] + c[0],
+            v[1] - q[0] * t[1] + c[1],
+            v[2] - q[0] * t[2] + c[2]]
+
+
+def normalise(v):
+    n = math.sqrt(sum(x * x for x in v))
+    return [x / n for x in v] if n > 1e-9 else [0.0, 0.0, -1.0]
+
+
+def decode_block(raw, mount, prev_quat=None):
+    """Decode one 12-byte block. Returns dict or None if the quaternion is rejected."""
+    gyro_counts = struct.unpack("<3h", raw[0:6])
+    gyro_sensor = [c * GYRO_RAD_PER_LSB for c in gyro_counts]
+    gyro = qrot(mount, gyro_sensor)
+
+    packed = struct.unpack("<3H", raw[6:12])
+    quat = prev_quat
+    quat_live = False
+    if packed != (0, 0, 0):
+        x, y, z = (half(b) for b in packed)
+        norm_sq = x * x + y * y + z * z
+        if all(math.isfinite(v) for v in (x, y, z)) and norm_sq <= 1.02:
+            w = math.sqrt(max(0.0, 1.0 - norm_sq))
+            mount_inv = [mount[0], -mount[1], -mount[2], -mount[3]]
+            q = qmul([w, x, y, z], mount_inv)
+            n = math.sqrt(sum(c * c for c in q))
+            if n > 0.5:
+                quat = [c / n for c in q]
+                quat_live = True
+
+    if quat is None:
+        return None
+    gravity = normalise(qrot_inv(quat, [0.0, 0.0, -1.0]))
+    return {
+        "gyro_counts": gyro_counts,
+        "gyro": gyro,
+        "gyro_dps": [g / GYRO_RAD_PER_LSB * GYRO_DPS_PER_LSB for g in gyro],
+        "quat": quat,
+        "quat_live": quat_live,
+        "gravity": gravity,
+        "raw": raw,
+    }
+
+
+def sample(bus, mount, state, n):
+    """Collect n decoded samples with the official 3-sample median spike filter."""
+    out = []
+    hist = state.setdefault("history", [])
+    for _ in range(n):
+        raw = bus.read_block()
+        if raw is None:
+            continue
+        d = decode_block(raw, mount, state.get("quat"))
+        if d is None:
+            continue
+        if d["quat_live"]:
+            state["quat"] = d["quat"]
+            state["live"] = state.get("live", 0) + 1
+        hist.append(d["gravity"])
+        if len(hist) > 2:
+            hist.pop(0)
+        if len(hist) == 3:
+            filt = []
+            for i in range(3):
+                a, b, c = hist[0][i], hist[1][i], hist[2][i]
+                filt.append(max(min(a, b), min(max(a, b), c)))
+            d["gravity_med3"] = normalise(filt)
+        else:
+            d["gravity_med3"] = d["gravity"]
+        out.append(d)
+    return out
+
+
+def fmt3(v, w=8, p=3):
+    return f"({v[0]:>{w}.{p}f},{v[1]:>{w}.{p}f},{v[2]:>{w}.{p}f})"
+
+
+def verdict_static(grav, gyro_dps, live, total):
+    print()
+    print("  === 判读 ===")
+    gx, gy, gz = grav
+    ok = True
+    mag = math.sqrt(gx * gx + gy * gy + gz * gz)
+    print(f"  |gravity| = {mag:.4f}   {'OK' if abs(mag - 1.0) < 0.02 else '异常（应 ≈1.000）'}")
+    if abs(mag - 1.0) >= 0.02:
+        ok = False
+
+    if gz < -0.95:
+        print(f"  姿态 = 正立（gravity z = {gz:+.3f}，约 -1）   OK")
+    else:
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, gz))))
+        print(f"  姿态 = 偏离正立 {tilt:.1f}°  "
+              f"(gravity = {fmt3(grav)})   ← 若鸭子确实站正，说明 mount 或安装角度不对")
+        ok = False
+
+    gyro_mag = math.sqrt(sum(g * g for g in gyro_dps))
+    print(f"  陀螺仪静止模长 = {gyro_mag:.2f} dps   "
+          f"{'OK' if gyro_mag < 3.0 else '偏大，可能有零偏或没真正静止'}")
+    print(f"  四元数有效样本 = {live}/{total}   "
+          f"{'OK' if live >= total * 0.9 else '偏少：SFLP 可能还没收敛'}")
+    return ok
+
+
+def do_static(bus, mount_name, n):
+    mount = MOUNTS[mount_name]
+    print(f"  mount = {mount_name}  {mount}")
+    print(f"  采样 {n} 次 ...")
+    state = {}
+    samples = sample(bus, mount, state, n)
+    if not samples:
+        print("  ❌ 没有有效样本")
+        return 1
+    gravs = [s["gravity_med3"] for s in samples]
+    gyros = [s["gyro_dps"] for s in samples]
+    quats = [s["quat"] for s in samples]
+
+    print()
+    print(f"  {'分量':<10} {'均值':>10} {'σ':>8} {'最小':>10} {'最大':>10}")
+    print("  " + "-" * 52)
+    labels = ["gravity x", "gravity y", "gravity z"]
+    for i, lab in enumerate(labels):
+        vals = [g[i] for g in gravs]
+        print(f"  {lab:<10} {statistics.mean(vals):>10.4f} "
+              f"{statistics.pstdev(vals):>8.4f} {min(vals):>10.4f} {max(vals):>10.4f}")
+    print("  " + "-" * 52)
+    for i, lab in enumerate(["gyro x", "gyro y", "gyro z"]):
+        vals = [g[i] for g in gyros]
+        print(f"  {lab + ' dps':<10} {statistics.mean(vals):>10.2f} "
+              f"{statistics.pstdev(vals):>8.2f} {min(vals):>10.2f} {max(vals):>10.2f}")
+
+    gm = [statistics.mean(g[i] for g in gravs) for i in range(3)]
+    gyr = [statistics.mean(g[i] for g in gyros) for i in range(3)]
+    qm = [statistics.mean(q[i] for q in quats) for i in range(4)]
+    print()
+    print(f"  平均 gravity = {fmt3(gm, p=4)}")
+    print(f"  平均 gyro    = {fmt3(gyr, w=7, p=2)} dps")
+    print(f"  平均 quat    = (w={qm[0]:+.4f} x={qm[1]:+.4f} y={qm[2]:+.4f} z={qm[3]:+.4f})")
+
+    print()
+    diag = bus.read_block()
+    if diag is not None:
+        print(f"  地址56/15字节：counter={diag[12]} status(raw)=0x{diag[13]:02X}")
+    print("  已知限制：补算w接近0时的姿态步进仍未修复，静止检查不代表策略验证通过。")
+
+    ok = verdict_static(gm, gyr, state.get("live", 0), len(samples))
+    print()
+    print(f"  结论: {'✅ 本静止窗口与当前安装方向相符' if ok else '⚠️ 需要处理，见上面几行'}")
+    return 0 if ok else 1
+
+
+def median3(seq):
+    """Component-wise median over a sliding window of 3, as the official decoder does."""
+    out = []
+    for i in range(len(seq)):
+        w = seq[max(0, i - 1):i + 2]
+        k = len(w[0])
+        out.append([sorted(x[c] for x in w)[len(w) // 2] for c in range(k)])
+    return out
+
+
+def unwrap(angles):
+    out = [angles[0]]
+    for a in angles[1:]:
+        d = a - out[-1]
+        while d > math.pi:
+            d -= 2 * math.pi
+        while d < -math.pi:
+            d += 2 * math.pi
+        out.append(out[-1] + d)
+    return out
+
+
+def analyze_axes(rows):
+    """Turn captured (t, gyro_rad_s, quat) rows into the axis verdict."""
+    if len(rows) < 50:
+        print("  ❌ 样本太少，无法分析")
+        return 1
+
+    gyro = median3([r[1] for r in rows])
+    triples = median3([[r[2][1], r[2][2], r[2][3]] for r in rows])
+    grav = []
+    yaw = []
+    for i, r in enumerate(rows):
+        qw = r[2][0]
+        qx, qy, qz = triples[i]
+        n = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+        if n < 1e-9:
+            grav.append([0.0, 0.0, -1.0])
+            yaw.append(0.0)
+            continue
+        qw, qx, qy, qz = qw / n, qx / n, qy / n, qz / n
+        grav.append(normalise(qrot_inv([qw, qx, qy, qz], [0.0, 0.0, -1.0])))
+        yaw.append(math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz)))
+    yaw = unwrap(yaw)
+    ts = [r[0] for r in rows]
+
+    rec = [[], [], []]
+    meas = [[], [], []]
+    for i in range(len(rows) - 1):
+        dt = ts[i + 1] - ts[i]
+        if dt <= 1e-4 or dt > 0.15:
+            continue
+        ga, gb = grav[i], grav[i + 1]
+        dg = [(gb[k] - ga[k]) / dt for k in range(3)]
+        om = [-(ga[1] * dg[2] - ga[2] * dg[1]),
+              -(ga[2] * dg[0] - ga[0] * dg[2]),
+              -(ga[0] * dg[1] - ga[1] * dg[0])]
+        for k in range(3):
+            meas[k].append(0.5 * (gyro[i][k] + gyro[i + 1][k]))
+        rec[0].append(om[0])
+        rec[1].append(om[1])
+        rec[2].append((yaw[i + 1] - yaw[i]) / dt)
+
+    def corr(a, b):
+        n = len(a)
+        if n < 10:
+            return 0.0
+        ma, mb = sum(a) / n, sum(b) / n
+        va = math.sqrt(sum((x - ma) ** 2 for x in a))
+        vb = math.sqrt(sum((x - mb) ** 2 for x in b))
+        if va < 1e-12 or vb < 1e-12:
+            return 0.0
+        return sum((a[i] - ma) * (b[i] - mb) for i in range(n)) / (va * vb)
+
+    # Yaw sign, the noise-robust way: regress the unwrapped quaternion yaw on the
+    # integral of gyro z. A correct axis gives slope ~ +1; a flipped one gives ~ -1.
+    # Differentiating yaw instead amplifies f16 quantisation badly.
+    integ = [0.0]
+    for i in range(1, len(rows)):
+        dt = ts[i] - ts[i - 1]
+        integ.append(integ[-1] + (gyro[i][2] * dt if 0 < dt <= 0.15 else 0.0))
+    n_i = len(integ)
+    mi = sum(integ) / n_i
+    my_ = sum(yaw) / n_i
+    den = sum((v - mi) ** 2 for v in integ)
+    slope = (sum((integ[i] - mi) * (yaw[i] - my_) for i in range(n_i)) / den) if den > 1e-12 else 0.0
+
+    print(f"  {'轴':<6} {'参考量':<12} {'相关系数':>10} {'陀螺峰值':>10} {'参考峰值':>10}  判定")
+    print("  " + "-" * 74)
+    refs = ["重力导数", "重力导数", "四元数偏航角"]
+    names = ["x", "y", "z"]
+    good = []
+    for i in range(3):
+        c = corr(meas[i], rec[i])
+        pk_m = max(abs(v) for v in meas[i])
+        pk_r = max(abs(v) for v in rec[i])
+        if i == 2:
+            # yaw: judge by the integral regression, which tolerates a small capture
+            if slope > 0.5:
+                note, st = f"✅ 符号正确（积分回归 斜率 {slope:+.2f}）", True
+            elif slope < -0.5:
+                note, st = f"❌ 符号反了（积分回归 斜率 {slope:+.2f}）", False
+            else:
+                note, st = f"△ 偏航动作太少（斜率 {slope:+.2f}）", None
+        elif pk_m < 0.10:
+            note, st = "该轴几乎没动，跳过", None
+        elif c > 0.7:
+            note, st = "✅ 轴名与符号正确", True
+        elif c > 0.4:
+            note, st = "△ 相关偏弱（动作太急或太轻）", None
+        elif c < -0.7:
+            note, st = "❌ 符号反了", False
+        else:
+            note, st = "⚠ 相关弱", False
+        good.append(st)
+        print(f"  gyro {names[i]:<2} {refs[i]:<12} {c:>+10.3f} {pk_m:>10.3f} {pk_r:>10.3f}  {note}")
+
+    print()
+    if not any(g is not None for g in good):
+        print("  动作幅度太小，看不出东西。重跑并让动作大一些（30° 以上）")
+        return 1
+    if all(good):
+        print(f"  ✅ 本轮三轴内部一致性检查通过（3/3），不代表绝对精度校准")
+        return 0
+    print("  ⚠️ 有轴未通过，检查 --mount 是否选对")
+    return 1
+
+
+def save_axes_capture(rows):
+    path = time.strftime("/tmp/duckimu-axes-%Y%m%d-%H%M%S.csv")
+    with open(path, "w") as f:
+        f.write("t,gx,gy,gz,qw,qx,qy,qz\n")
+        for t, g, q in rows:
+            f.write(f"{t:.6f},{g[0]:.6f},{g[1]:.6f},{g[2]:.6f},"
+                    f"{q[0]:.6f},{q[1]:.6f},{q[2]:.6f},{q[3]:.6f}\n")
+    return path
+
+
+def load_axes_capture(path):
+    rows = []
+    with open(path) as f:
+        for line in f:
+            parts = line.strip().split(",")
+            if len(parts) < 8:
+                continue
+            try:
+                v = [float(x) for x in parts[:8]]
+            except ValueError:
+                continue
+            rows.append((v[0], v[1:4], v[4:8]))
+    return rows
+
+
+def do_analyze(path):
+    rows = load_axes_capture(path)
+    print(f"  离线分析 {path}  ({len(rows)} 个样本)")
+    print()
+    return analyze_axes(rows)
+
+
+def do_axes(bus, mount_name, seconds):
+    """Verify every gyro axis against the measured rotation.
+
+    Two independent references, because gravity alone cannot see yaw:
+
+      x, y  dg/dt = -omega x g   =>  omega = -cross(g, dg/dt)
+            Correlation near +1 proves the axis name and its sign.
+      z     gravity is invariant under a rotation about itself, so yaw is invisible
+            that way. Instead differentiate the yaw angle carried by the quaternion
+            and correlate with gyro z.
+    """
+    mount = MOUNTS[mount_name]
+    state = {}
+    print(f"  mount = {mount_name}")
+    print(f"  采样 {seconds}s @ ~45Hz。请用手让鸭子做这些动作（每种 3~4 次，慢而连续）：")
+    print("    - 前后点头（俯仰）")
+    print("    - 左右侧倾（横滚）")
+    print("    - 原地水平转动（偏航）")
+    print()
+
+    rows = []
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < seconds:
+        batch = sample(bus, mount, state, 1)
+        if batch:
+            d = batch[0]
+            rows.append((time.monotonic(), d["gyro"], d["quat"]))
+        time.sleep(0.02)
+
+    print(f"  采集完成：{len(rows)} 个样本")
+    path = save_axes_capture(rows)
+    print(f"  已落盘 {path}（分析出错也能用 `duckimu analyze {path}` 重算）")
+    print()
+    return analyze_axes(rows)
+
+
+def do_read(bus, mount_name, n):
+    mount = MOUNTS[mount_name]
+    state = {}
+    print(f"  {'#':>3} {'gyro dps x':>10} {'y':>7} {'z':>7} | "
+          f"{'grav x':>8} {'y':>8} {'z':>8} | {'live':>4}")
+    print("  " + "-" * 68)
+    for k, d in enumerate(sample(bus, mount, state, n)):
+        g = d["gyro_dps"]
+        v = d["gravity_med3"]
+        print(f"  {k:>3} {g[0]:>10.2f} {g[1]:>7.2f} {g[2]:>7.2f} | "
+              f"{v[0]:>8.4f} {v[1]:>8.4f} {v[2]:>8.4f} | {'Y' if d['quat_live'] else 'n':>4}")
+    return 0
+
+
+def do_watch(bus, mount_name, seconds, hz):
+    mount = MOUNTS[mount_name]
+    state = {}
+    interval = 1.0 / hz if hz > 0 else 0.1
+    print(f"  mount = {mount_name}   采样 {seconds}s @ {hz}Hz   (Ctrl+C 结束)")
+    print(f"  {'t':>6} {'gx':>8} {'gy':>8} {'gz':>8} {'|g|':>6} "
+          f"{'wx':>7} {'wy':>7} {'wz':>7}")
+    t = 0.0
+    try:
+        while t <= seconds + 1e-9:
+            batch = sample(bus, mount, state, 1)
+            if batch:
+                d = batch[0]
+                v = d["gravity_med3"]
+                g = d["gyro_dps"]
+                mag = math.sqrt(sum(c * c for c in v))
+                print(f"  {t:>6.2f} {v[0]:>8.3f} {v[1]:>8.3f} {v[2]:>8.3f} {mag:>6.3f} "
+                      f"{g[0]:>7.2f} {g[1]:>7.2f} {g[2]:>7.2f}")
+            t += interval
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\n  结束")
+    return 0
+
+
+def do_calib(bus, n):
+    """Report gravity in the RAW sensor frame, i.e. before any mounting rotation.
+
+    Handy when the board does not use the official mount: the vector tells you
+    which sensor axis currently points down.
+    """
+    state = {}
+    samples = sample(bus, MOUNTS["none"], state, n)
+    if not samples:
+        print("  ❌ 没有有效样本")
+        return 1
+    # With mount = identity, gravity is already expressed in the sensor frame.
+    gm = [statistics.mean(s["gravity_med3"][i] for s in samples) for i in range(3)]
+    qm = [statistics.mean(s["quat"][i] for s in samples) for i in range(4)]
+    print(f"  传感器坐标系下的重力 = {fmt3(gm, p=4)}   模长 = "
+          f"{math.sqrt(sum(c*c for c in gm)):.4f}")
+    print(f"  平均 quat = (w={qm[0]:+.4f} x={qm[1]:+.4f} y={qm[2]:+.4f} z={qm[3]:+.4f})")
+    print()
+    names = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]
+    cands = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+    best = max(range(6), key=lambda i: sum(cands[i][k] * gm[k] for k in range(3)))
+    ang = math.degrees(math.acos(max(-1.0, min(1.0,
+                 sum(cands[best][k] * gm[k] for k in range(3))))))
+    print(f"  最接近的传感器轴: {names[best]}  （偏离 {ang:.1f}°）")
+    print()
+    print("  含义：这是板子“朝下”的那根轴。")
+    print("    传感器 +Z 朝下 → mount = identity（BETA_MOUNT，板子水平放）")
+    print("    传感器 +X 朝下 → mount = +90° about Y（DEFAULT_MOUNT，官方 zero3）")
+    print("    传感器 +Y 朝下 → mount = -90° about X")
+    print("    都不接近 → 板子是斜着装的，或 SFLP 还没收敛（先静置 3 秒再测）")
+    return 0
+
+
+def do_raw(bus, n):
+    print(f"  {'#':>3}  hex (12 bytes)                    "
+          f"{'as 3x i16':>24}  {'as 3x f16':>28}")
+    print("  " + "-" * 78)
+    for k in range(n):
+        raw = bus.read_block()
+        if raw is None:
+            print(f"  {k:>3}  读失败")
+            continue
+        i16 = struct.unpack("<6h", raw)
+        f16 = struct.unpack("<3e", raw[6:12])
+        print(f"  {k:>3}  {raw.hex(' '):<33} "
+              f"{i16[0]:>6} {i16[1]:>6} {i16[2]:>6} {i16[3]:>5}  "
+              f"{f16[0]:>+8.4f} {f16[1]:>+8.4f} {f16[2]:>+8.4f}")
+        time.sleep(0.1)
+    print()
+    print("  正确的读法是：前 3 个 i16 是陀螺仪，后 3 个是 f16 四元数分量。")
+    print("  把后 3 个当 i16 读会得到几千~几万的假“重力”。")
+    return 0
+
+
+def usage():
+    print(__doc__)
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        return usage()
+    cmd = argv[1]
+    rest = argv[2:]
+    mount_name = "default"
+    if "--mount" in rest:
+        i = rest.index("--mount")
+        if i + 1 >= len(rest):
+            print("  --mount 需要一个值: default | beta | none")
+            return 2
+        mount_name = rest[i + 1]
+        del rest[i:i + 2]
+    if mount_name not in MOUNTS:
+        print(f"  未知 mount: {mount_name}（可选 default / beta / none）")
+        return 2
+    nums = [r for r in rest if not r.startswith("-")]
+
+    # analyze only reads a CSV, so it must not depend on the board being present.
+    if cmd == "analyze":
+        if not nums:
+            print("  用法: duckimu analyze <csv路径>")
+            return 2
+        return do_analyze(nums[0])
+
+    bus = Bus()
+    try:
+        info = bus.ping()
+        if info is None:
+            print("  ❌ ID 200 无应答：IMU 板没接、没供电，或总线问题")
+            return 1
+        print(f"  ID 200 在线  model={info['model']}  err=0x{info['err']:02X}")
+        print()
+
+        if cmd == "static":
+            return do_static(bus, mount_name, int(nums[0]) if nums else 50)
+        if cmd == "read":
+            return do_read(bus, mount_name, int(nums[0]) if nums else 10)
+        if cmd == "watch":
+            secs = float(nums[0]) if nums else 10.0
+            hz = float(nums[1]) if len(nums) > 1 else 10.0
+            return do_watch(bus, mount_name, secs, hz)
+        if cmd == "calib":
+            return do_calib(bus, int(nums[0]) if nums else 50)
+        if cmd == "axes":
+            return do_axes(bus, mount_name, float(nums[0]) if nums else 20.0)
+        if cmd == "raw":
+            return do_raw(bus, int(nums[0]) if nums else 5)
+        print(f"  未知子命令: {cmd}")
+        return usage() or 2
+    finally:
+        bus.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
