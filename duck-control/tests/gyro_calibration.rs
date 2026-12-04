@@ -13,7 +13,10 @@ fn fixed_bias_removes_stationary_offset_and_preserves_signed_motion() {
     for (motion, expected) in [
         ([0i16, 0, 0], [0.0, 0.0, 0.0]),
         ([200, -300, 400], [300.0 * LSB, 200.0 * LSB, 400.0 * LSB]),
-        ([-200, 300, -400], [-300.0 * LSB, -200.0 * LSB, -400.0 * LSB]),
+        (
+            [-200, 300, -400],
+            [-300.0 * LSB, -200.0 * LSB, -400.0 * LSB],
+        ),
     ] {
         let mut raw = [0u8; 12];
         for i in 0..3 {
@@ -25,7 +28,10 @@ fn fixed_bias_removes_stationary_offset_and_preserves_signed_motion() {
         for _ in 0..4 {
             let corrected = calibrated.decode(&raw);
             let untouched = original.decode(&raw);
-            assert_eq!(corrected.quat, untouched.quat, "bias must not modify SFLP attitude");
+            assert_eq!(
+                corrected.quat, untouched.quat,
+                "bias must not modify SFLP attitude"
+            );
             assert_eq!(corrected.gravity, untouched.gravity);
         }
         let imu = calibrated.decode(&raw);
@@ -33,9 +39,13 @@ fn fixed_bias_removes_stationary_offset_and_preserves_signed_motion() {
             assert!((imu.gyro[i] - expected[i]).abs() < 1e-12);
         }
         let obs = duck_control::obs::Observation::build(
-            &imu, &duck_control::DEFAULT_POSITION, &[0.; duck_control::NUM_JOINTS],
-            &duck_control::DEFAULT_POSITION, &[0.; duck_control::obs::ACTION_LEN],
-            &duck_control::obs::Command::default());
+            &imu,
+            &duck_control::DEFAULT_POSITION,
+            &[0.; duck_control::NUM_JOINTS],
+            &duck_control::DEFAULT_POSITION,
+            &[0.; duck_control::obs::ACTION_LEN],
+            &duck_control::obs::Command::default(),
+        );
         for i in 0..3 {
             assert!((obs.as_slice()[i] as f64 - expected[i]).abs() < 1e-7);
         }
@@ -45,7 +55,14 @@ fn fixed_bias_removes_stationary_offset_and_preserves_signed_motion() {
 #[test]
 fn calibration_parser_pins_frame_units_and_device_scope() {
     let c = GyroCalibration::parse(CONFIG, "zero3").unwrap();
-    assert_eq!(c.bias_sensor_rad_s(), [0.0013553448961419463, 0.0034651362207289756, 0.011257005131459228]);
+    assert_eq!(
+        c.bias_sensor_rad_s(),
+        [
+            0.0013553448961419463,
+            0.0034651362207289756,
+            0.011257005131459228
+        ]
+    );
     assert!(GyroCalibration::parse(CONFIG, "beta").is_err());
     assert!(GyroCalibration::parse(CONFIG, "face-board-v1").is_err());
 }
@@ -68,6 +85,9 @@ fn malformed_coefficients_cannot_silently_change_policy_inputs() {
         CONFIG.replace("\"version\":1,", ""),
         CONFIG.replace("\"version\":1", "\"version\":1,\"typo\":0"),
     ] {
-        assert!(GyroCalibration::parse(&invalid, "zero3").is_err(), "accepted {invalid}");
+        assert!(
+            GyroCalibration::parse(&invalid, "zero3").is_err(),
+            "accepted {invalid}"
+        );
     }
 }

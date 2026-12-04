@@ -97,6 +97,15 @@ class GyroCalibrationTests(unittest.TestCase):
                 self.assertEqual(invalid["gyro_bias_sensor_rad_s"], [0., 0., 0.])
                 self.assertTrue(invalid["error"])
 
+    def test_excessively_nested_file_is_visible_invalid_zero_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "imu.json"
+            path.write_text("[" * 10000 + "0" + "]" * 10000, encoding="utf-8")
+            result = self.module["load_gyro_calibration"](path)
+            self.assertEqual(result["status"], "invalid")
+            self.assertEqual(result["gyro_bias_sensor_rad_s"], [0., 0., 0.])
+            self.assertTrue(result["error"])
+
     def test_direct_loop_freezes_loaded_bias_and_decodes_real_packet(self):
         module = self.module
         load = module["load_gyro_calibration"]

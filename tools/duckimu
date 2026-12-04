@@ -111,7 +111,7 @@ def load_gyro_calibration(path=CALIBRATION_PATH, board="zero3"):
         bias = parse_gyro_calibration(Path(path).read_text(encoding="utf-8"), board)
     except FileNotFoundError:
         result["status"] = "missing"
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         result.update(status="invalid", error=str(error))
     else:
         result.update(status="loaded", gyro_bias_sensor_rad_s=bias)

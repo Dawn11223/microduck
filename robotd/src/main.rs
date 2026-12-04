@@ -21,11 +21,11 @@
 mod chorale;
 mod control;
 mod emotion;
-mod head_imu;
-mod imu_calibration;
 #[cfg(test)]
 mod gyro_calibration_tests;
+mod head_imu;
 mod idle_head;
+mod imu_calibration;
 mod intents;
 mod laser;
 mod leds;

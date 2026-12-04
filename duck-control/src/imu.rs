@@ -68,7 +68,11 @@ impl GyroCalibration {
         if board != "zero3" || calibration.board != board || calibration.sensor != "lsm6dsv16x" {
             return Err("IMU calibration board/sensor does not match this device".into());
         }
-        if calibration.gyro_bias_sensor_rad_s.iter().any(|v| !v.is_finite() || v.abs() > 0.1) {
+        if calibration
+            .gyro_bias_sensor_rad_s
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 0.1)
+        {
             return Err("gyro bias must be finite and within +/-0.1 rad/s per axis".into());
         }
         Ok(calibration)
@@ -160,9 +164,10 @@ impl SflpDecoder {
             i16::from_le_bytes([raw[2], raw[3]]) as f64 * GYRO_RAD_PER_LSB,
             i16::from_le_bytes([raw[4], raw[5]]) as f64 * GYRO_RAD_PER_LSB,
         ];
-        let gyro = rotate(self.mount, std::array::from_fn(|i| {
-            gyro_sensor[i] - self.gyro_bias_sensor_rad_s[i]
-        }));
+        let gyro = rotate(
+            self.mount,
+            std::array::from_fn(|i| gyro_sensor[i] - self.gyro_bias_sensor_rad_s[i]),
+        );
 
         // All-zero quaternion bytes mean SFLP has not written its table yet — the board
         // just powered up, or its init failed. Keep the last good value.
@@ -325,11 +330,13 @@ mod tests {
         // Upright: gravity is the trunk frame's own -z.
         assert!(
             (imu.gravity[0]).abs() < 5e-3 && (imu.gravity[1]).abs() < 5e-3,
-            "gravity should be vertical, got {:?}", imu.gravity
+            "gravity should be vertical, got {:?}",
+            imu.gravity
         );
         assert!(
             (imu.gravity[2] + 1.0).abs() < 5e-3,
-            "gravity should be (0,0,-1), got {:?}", imu.gravity
+            "gravity should be (0,0,-1), got {:?}",
+            imu.gravity
         );
 
         // 52.5, 17.5 and 35 deg/s in the sensor frame. Rotating them into the trunk cannot
@@ -343,11 +350,18 @@ mod tests {
         );
 
         let obs = crate::obs::Observation::build(
-            &imu, &crate::model::DEFAULT_POSITION, &[0.; NUM_JOINTS],
+            &imu,
             &crate::model::DEFAULT_POSITION,
-            &[0.; crate::obs::ACTION_LEN], &crate::obs::Command::default());
+            &[0.; NUM_JOINTS],
+            &crate::model::DEFAULT_POSITION,
+            &[0.; crate::obs::ACTION_LEN],
+            &crate::obs::Command::default(),
+        );
         for (got, want) in obs.as_slice()[..3].iter().zip(imu.gyro) {
-            assert!((*got as f64 - want).abs() < 1e-6, "gyro block: {got} vs {want}");
+            assert!(
+                (*got as f64 - want).abs() < 1e-6,
+                "gyro block: {got} vs {want}"
+            );
         }
     }
 
@@ -359,11 +373,19 @@ mod tests {
         let fixtures = [
             (
                 [0xB837u16, 0x37CC, 0xB7E3],
-                [0.019595376463200646, -0.004505839586471853, -0.9997978388808844],
+                [
+                    0.019595376463200646,
+                    -0.004505839586471853,
+                    -0.9997978388808844,
+                ],
             ),
             (
                 [0xB7FDu16, 0xB825, 0x37AB],
-                [0.024842406671219064, -0.002209977335218234, -0.999688937035396],
+                [
+                    0.024842406671219064,
+                    -0.002209977335218234,
+                    -0.999688937035396,
+                ],
             ),
         ];
         for (xyz, expected_gravity) in fixtures {
@@ -379,10 +401,15 @@ mod tests {
             decoder.decode(&raw);
             let imu = decoder.decode(&raw);
             for (got, expected) in imu.gravity.iter().zip(expected_gravity) {
-                assert!((got - expected).abs() < 1e-9, "gravity: {got} vs {expected}");
+                assert!(
+                    (got - expected).abs() < 1e-9,
+                    "gravity: {got} vs {expected}"
+                );
             }
             for (got, expected) in imu.gyro.iter().zip([
-                0.07694776867632341, -0.29864692317901476, 0.16532083953375934,
+                0.07694776867632341,
+                -0.29864692317901476,
+                0.16532083953375934,
             ]) {
                 assert!((got - expected).abs() < 1e-9, "gyro: {got} vs {expected}");
             }

@@ -402,21 +402,39 @@ impl DynamixelIo {
     /// outside, looks exactly like no robot at all.
     pub fn imu_answers(&mut self) -> Result<bool> {
         rustypot::DynamixelProtocolHandler::v1()
-            .ping(self.imu_port.as_mut().expect("open IMU descriptor").as_mut(), IMU_DXL_ID)
+            .ping(
+                self.imu_port
+                    .as_mut()
+                    .expect("open IMU descriptor")
+                    .as_mut(),
+                IMU_DXL_ID,
+            )
             .map_err(|e| IoError::Bus(format!("ping imu {IMU_DXL_ID}: {e}")))
     }
 
     fn read_imu_block(&mut self) -> Result<[u8; IMU_LIVE_BLOCK_LEN]> {
         let (bytes, status) = rustypot::DynamixelProtocolHandler::v1()
-            .read_with_error(self.imu_port.as_mut().expect("open IMU descriptor").as_mut(),
-                             IMU_DXL_ID, IMU_READ_ADDR, IMU_LIVE_BLOCK_LEN as u8)
+            .read_with_error(
+                self.imu_port
+                    .as_mut()
+                    .expect("open IMU descriptor")
+                    .as_mut(),
+                IMU_DXL_ID,
+                IMU_READ_ADDR,
+                IMU_LIVE_BLOCK_LEN as u8,
+            )
             .map_err(|e| IoError::Bus(format!("Protocol1 imu READ {IMU_READ_ADDR}: {e}")))?;
         if !status.is_ok() {
-            return Err(IoError::Bus(format!("Protocol1 imu status error {:#04x}", status.byte())));
+            return Err(IoError::Bus(format!(
+                "Protocol1 imu status error {:#04x}",
+                status.byte()
+            )));
         }
         let got = bytes.len();
         bytes.try_into().map_err(|_| IoError::ShortRead {
-            what: "Protocol1 imu block", expected: IMU_LIVE_BLOCK_LEN, got,
+            what: "Protocol1 imu block",
+            expected: IMU_LIVE_BLOCK_LEN,
+            got,
         })
     }
 
@@ -638,7 +656,11 @@ impl DynamixelIo {
 /// a duplicated descriptor with its own short read timeout serves Protocol1 IMU
 /// transactions. Calls are sequential. Both descriptors must close before a baud
 /// change. `fast_sync_read` only applies to the fifteen Protocol2 servos.
-fn open_controller(port: &str, baud: u32, fast_sync_read: bool) -> Result<(Xl330Controller, Box<dyn serialport::SerialPort>)> {
+fn open_controller(
+    port: &str,
+    baud: u32,
+    fast_sync_read: bool,
+) -> Result<(Xl330Controller, Box<dyn serialport::SerialPort>)> {
     let serial = serialport::new(port, baud)
         .timeout(READ_TIMEOUT)
         .open()
@@ -646,8 +668,12 @@ fn open_controller(port: &str, baud: u32, fast_sync_read: bool) -> Result<(Xl330
             path: port.to_owned(),
             source: std::io::Error::other(e),
         })?;
-    let mut imu_port = serial.try_clone().map_err(|e| IoError::Bus(format!("clone IMU descriptor: {e}")))?;
-    imu_port.set_timeout(IMU_READ_TIMEOUT).map_err(|e| IoError::Bus(format!("IMU timeout: {e}")))?;
+    let mut imu_port = serial
+        .try_clone()
+        .map_err(|e| IoError::Bus(format!("clone IMU descriptor: {e}")))?;
+    imu_port
+        .set_timeout(IMU_READ_TIMEOUT)
+        .map_err(|e| IoError::Bus(format!("IMU timeout: {e}")))?;
     let controller = Xl330Controller::new().with_protocol_v2();
     let controller = if fast_sync_read {
         controller.with_fast_sync_read()
@@ -680,8 +706,13 @@ impl RobotIo for DynamixelIo {
         let imu_block = self.read_imu_block();
         if tracing {
             crate::diagnostic::record(crate::diagnostic::Event::ImuRead {
-                start_ns: read_start, end_ns: crate::diagnostic::now_ns(),
-                ok: imu_block.is_ok(), raw: imu_block.as_ref().copied().unwrap_or([0; IMU_LIVE_BLOCK_LEN]),
+                start_ns: read_start,
+                end_ns: crate::diagnostic::now_ns(),
+                ok: imu_block.is_ok(),
+                raw: imu_block
+                    .as_ref()
+                    .copied()
+                    .unwrap_or([0; IMU_LIVE_BLOCK_LEN]),
             });
         }
         let imu_block = imu_block?;
@@ -707,8 +738,7 @@ impl RobotIo for DynamixelIo {
                 raw,
             });
         }
-        let blocks =
-            blocks.map_err(|e| IoError::Bus(format!("motor sync_read: {e}")))?;
+        let blocks = blocks.map_err(|e| IoError::Bus(format!("motor sync_read: {e}")))?;
 
         if blocks.len() != NUM_JOINTS {
             return Err(IoError::ShortRead {
@@ -999,13 +1029,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn replacement_imu_answers_protocol1_ping_on_the_shared_port() {
-        use std::io::{Read, Write};
         use serialport::SerialPort;
+        use std::io::{Read, Write};
         let (mut master, slave) = serialport::TTYPort::pair().unwrap();
         let name = slave.name().unwrap();
         drop(slave);
         let mut io = DynamixelIo::open(&name, false).unwrap();
-        io.imu_port.as_mut().unwrap().set_timeout(Duration::from_millis(100)).unwrap();
+        io.imu_port
+            .as_mut()
+            .unwrap()
+            .set_timeout(Duration::from_millis(100))
+            .unwrap();
         master.set_timeout(Duration::from_secs(1)).unwrap();
         let peer = std::thread::spawn(move || {
             let mut request = [0; 6];
@@ -1018,36 +1052,49 @@ mod tests {
         });
         let answered = io.imu_answers().unwrap_or(false);
         let request = peer.join().unwrap();
-        assert!(answered, "replacement IMU did not answer; transmitted {request:?}");
+        assert!(
+            answered,
+            "replacement IMU did not answer; transmitted {request:?}"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn replacement_imu_requires_full_error_free_live_block() {
-        use std::io::{Read, Write};
         use serialport::SerialPort;
+        use std::io::{Read, Write};
         for (length, error, wanted) in [(15, 0, true), (14, 0, false), (15, 4, false)] {
             let (mut master, slave) = serialport::TTYPort::pair().unwrap();
             let name = slave.name().unwrap();
             drop(slave);
             let mut io = DynamixelIo::open(&name, false).unwrap();
-            io.imu_port.as_mut().unwrap().set_timeout(Duration::from_millis(100)).unwrap();
+            io.imu_port
+                .as_mut()
+                .unwrap()
+                .set_timeout(Duration::from_millis(100))
+                .unwrap();
             master.set_timeout(Duration::from_secs(1)).unwrap();
             let peer = std::thread::spawn(move || {
                 let mut request = [0; 8];
                 master.read_exact(&mut request).unwrap();
-                assert_eq!(request, [255,255,200,4,2,56,15,234]);
-                let mut reply = vec![255,255,200,length+2,error];
+                assert_eq!(request, [255, 255, 200, 4, 2, 56, 15, 234]);
+                let mut reply = vec![255, 255, 200, length + 2, error];
                 reply.extend(std::iter::repeat_n(1, length as usize));
-                let sum = reply[2..].iter().fold(0u8, |a,b| a.wrapping_add(*b));
+                let sum = reply[2..].iter().fold(0u8, |a, b| a.wrapping_add(*b));
                 reply.push(!sum);
                 master.write_all(&reply).unwrap();
                 std::thread::sleep(Duration::from_millis(20));
             });
             let result = io.read_imu_block();
             peer.join().unwrap();
-            assert_eq!(result.is_ok(), wanted, "length={length}, status={error}: {result:?}");
-            if wanted { assert_eq!(result.unwrap(), [1;15]); }
+            assert_eq!(
+                result.is_ok(),
+                wanted,
+                "length={length}, status={error}: {result:?}"
+            );
+            if wanted {
+                assert_eq!(result.unwrap(), [1; 15]);
+            }
         }
     }
 
