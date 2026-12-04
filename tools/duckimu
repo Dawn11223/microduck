@@ -36,11 +36,17 @@ Subcommands:
     beta     identity, for a board lying flat with its axes already the trunk's
     none     identity, alias of beta but reported separately (raw sensor frame)
 
+Loads optional /etc/robot/imu-calibration.json once for this zero3. A fixed
+sensor-frame rad/s bias is subtracted before rotation; raw bytes/counts remain
+unchanged. --uncalibrated disables it for a diagnostic capture. --mount beta
+skips this device's correction. This does not change the chip's fused attitude.
+
 Expectation when the duck stands still, with the right mount:
     gravity ~= (0, 0, -1)      |g| = 1.000      x/y within +/-0.10
     gyro     ~= (0, 0, 0)      bias below a few dps
 """
 import math
+import json
 import os
 import statistics
 import struct
@@ -68,6 +74,48 @@ MOUNTS = {
     "beta": [1.0, 0.0, 0.0, 0.0],
     "none": [1.0, 0.0, 0.0, 0.0],
 }
+
+CALIBRATION_PATH = "/etc/robot/imu-calibration.json"
+
+
+def parse_gyro_calibration(text, board="zero3"):
+    """Validate the same small, sensor-frame schema as duck_control::imu."""
+    def unique_fields(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate calibration field: {key}")
+            obj[key] = value
+        return obj
+    data = json.loads(text, object_pairs_hook=unique_fields)
+    fields = {"version", "board", "sensor", "gyro_bias_sensor_rad_s"}
+    if not isinstance(data, dict) or set(data) != fields:
+        raise ValueError("calibration requires exactly version, board, sensor, gyro_bias_sensor_rad_s")
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise ValueError("unsupported calibration version")
+    if board != "zero3" or data["board"] != board or data["sensor"] != "lsm6dsv16x":
+        raise ValueError("calibration board/sensor does not match this device")
+    bias = data["gyro_bias_sensor_rad_s"]
+    if not isinstance(bias, list) or len(bias) != 3 or any(
+            type(v) not in (int, float) or abs(v) > .1 or not math.isfinite(v) for v in bias):
+        raise ValueError("gyro bias must contain three finite numbers within +/-0.1 rad/s")
+    return [float(v) for v in bias]
+
+
+def load_gyro_calibration(path=CALIBRATION_PATH, board="zero3"):
+    """Return bias and visible status; never adapt the value while acquiring data."""
+    result = {"path": str(path), "status": "skipped", "gyro_bias_sensor_rad_s": [0., 0., 0.]}
+    if board != "zero3":
+        return result
+    try:
+        bias = parse_gyro_calibration(Path(path).read_text(encoding="utf-8"), board)
+    except FileNotFoundError:
+        result["status"] = "missing"
+    except (OSError, ValueError) as error:
+        result.update(status="invalid", error=str(error))
+    else:
+        result.update(status="loaded", gyro_bias_sensor_rad_s=bias)
+    return result
 
 
 class Bus:
@@ -195,10 +243,10 @@ def normalise(v):
     return [x / n for x in v] if n > 1e-9 else [0.0, 0.0, -1.0]
 
 
-def decode_block(raw, mount, prev_quat=None):
+def decode_block(raw, mount, prev_quat=None, gyro_bias_sensor_rad_s=(0., 0., 0.)):
     """Decode one 12-byte block. Returns dict or None if the quaternion is rejected."""
     gyro_counts = struct.unpack("<3h", raw[0:6])
-    gyro_sensor = [c * GYRO_RAD_PER_LSB for c in gyro_counts]
+    gyro_sensor = [c * GYRO_RAD_PER_LSB - b for c, b in zip(gyro_counts, gyro_bias_sensor_rad_s)]
     gyro = qrot(mount, gyro_sensor)
 
     packed = struct.unpack("<3H", raw[6:12])
@@ -238,7 +286,8 @@ def sample(bus, mount, state, n):
         raw = bus.read_block()
         if raw is None:
             continue
-        d = decode_block(raw, mount, state.get("quat"))
+        d = decode_block(raw, mount, state.get("quat"),
+                         getattr(bus, "gyro_bias_sensor_rad_s", (0., 0., 0.)))
         if d is None:
             continue
         if d["quat_live"]:
@@ -635,6 +684,9 @@ def main(argv):
         return usage()
     cmd = argv[1]
     rest = argv[2:]
+    uncalibrated = "--uncalibrated" in rest
+    if uncalibrated:
+        rest.remove("--uncalibrated")
     mount_name = "default"
     if "--mount" in rest:
         i = rest.index("--mount")
@@ -655,7 +707,12 @@ def main(argv):
             return 2
         return do_analyze(nums[0])
 
+    calibration = load_gyro_calibration(board="beta" if mount_name == "beta" else "zero3")
+    if uncalibrated:
+        calibration.update(status="disabled", gyro_bias_sensor_rad_s=[0., 0., 0.])
+    print("  gyro calibration: " + json.dumps(calibration, ensure_ascii=False), file=sys.stderr)
     bus = Bus()
+    bus.gyro_bias_sensor_rad_s = calibration["gyro_bias_sensor_rad_s"]
     try:
         info = bus.ping()
         if info is None:

@@ -369,6 +369,26 @@ includes all 15 bytes so unchanged orientation with an advancing counter is fres
 For this zero3, measured trunk=[sensorZ,-sensorX,-sensorY]; Beta retains its mount.
 The prior board's 1/16.4 gyro coefficient and address124 path are removed.
 
+**Optional device gyro bias.** `/etc/robot/imu-calibration.json` is loaded once
+at first real bus startup and frozen across retries/recovery. Its exact JSON
+fields are `version: 1`, `board: "zero3"`, `sensor: "lsm6dsv16x"`, and
+`gyro_bias_sensor_rad_s: [x,y,z]`. Every coefficient must be finite and at most
+0.1 rad/s in absolute value; unknown/duplicate fields, wrong types and mismatched
+hardware are rejected. Other board types skip this zero3 calibration. An absent
+file logs zero correction; invalid/unreadable data warns and retains zero
+correction until restart. A valid value is subtracted in the sensor frame before
+mounting rotation and the existing median filter. The policy and state still see
+trunk rad/s. SFLP quaternion/projected gravity are unchanged: this does not correct
+the chip's fused yaw drift or temperature dependence.
+
+`tools/duckimu` and the browser direct agent load the same optional file once per
+session and report its status. Raw bytes/counts remain uncorrected; use the CLI's
+`--uncalibrated` for a zero-correction diagnostic. `--mount beta` skips the zero3
+file, while `--mount none` changes only the output frame. Removing the file and
+restarting the readers disables this correction. The zero-valued template is
+`deploy/imu-calibration.example.json`; the dated project record contains this
+device's measured coefficient and must not be deployed as a generic default.
+
 The w≈0 reconstruction anomaly remains unresolved and recorded in
 `docs/project/2026-11-29-replacement-imu.txt`. The `imu-observation-check` example
 can verify production IO and the actual 61-element observation builder with

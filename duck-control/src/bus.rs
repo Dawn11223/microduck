@@ -185,6 +185,11 @@ impl DynamixelIo {
         self.imu = SflpDecoder::new(mount);
     }
 
+    /// Supply both startup values together so a decoder reset cannot lose its bias.
+    pub fn set_imu_calibration(&mut self, mount: [f64; 4], gyro_bias_sensor_rad_s: [f64; 3]) {
+        self.imu = SflpDecoder::with_gyro_bias(mount, gyro_bias_sensor_rad_s);
+    }
+
     /// Assert — and correct — the EEPROM registers the control loop depends on.
     ///
     /// Returns how many needed fixing. A servo that has been factory-reset or swapped in

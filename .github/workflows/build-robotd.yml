@@ -61,12 +61,16 @@ jobs:
       - name: Diagnostic recorder tests
         run: cargo test --locked -p duck-control diagnostic::tests
 
+      - name: Direct IMU calibration tests
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
+
       - name: Control and daemon tests
         run: cargo test --locked -p duck-control -p robotd
 
       - name: Format modified Rust sources
         run: |
           rustfmt --edition 2024 duck-control/src/diagnostic.rs duck-control/src/bus.rs duck-control/src/imu.rs duck-control/src/io.rs duck-control/examples/imu-observation-check.rs duck-control/src/policy.rs robotd/src/control.rs robotd/src/main.rs
+          rustfmt --edition 2024 duck-control/tests/gyro_calibration.rs robotd/src/imu_calibration.rs robotd/src/gyro_calibration_tests.rs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -80,6 +84,9 @@ jobs:
             duck-control/src/policy.rs
             robotd/src/control.rs
             robotd/src/main.rs
+            duck-control/tests/gyro_calibration.rs
+            robotd/src/imu_calibration.rs
+            robotd/src/gyro_calibration_tests.rs
 
       - name: cargo build -p robotd
         env:

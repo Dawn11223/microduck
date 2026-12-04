@@ -48,6 +48,37 @@ impl Default for ImuData {
 /// gyro/quaternion checks. The former board's 1/16.4 coefficient does not apply.
 const GYRO_RAD_PER_LSB: f64 = 0.0175 * std::f64::consts::PI / 180.0;
 
+/// A local device's fixed sensor bias, never an adaptive estimate of current motion.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GyroCalibration {
+    version: u32,
+    board: String,
+    sensor: String,
+    gyro_bias_sensor_rad_s: [f64; 3],
+}
+
+impl GyroCalibration {
+    /// Pure validation; the daemon/tool owns file IO and its visible fallback policy.
+    pub fn parse(text: &str, board: &str) -> Result<Self, String> {
+        let calibration: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if calibration.version != 1 {
+            return Err("unsupported IMU calibration version".into());
+        }
+        if board != "zero3" || calibration.board != board || calibration.sensor != "lsm6dsv16x" {
+            return Err("IMU calibration board/sensor does not match this device".into());
+        }
+        if calibration.gyro_bias_sensor_rad_s.iter().any(|v| !v.is_finite() || v.abs() > 0.1) {
+            return Err("gyro bias must be finite and within +/-0.1 rad/s per axis".into());
+        }
+        Ok(calibration)
+    }
+
+    pub fn bias_sensor_rad_s(&self) -> [f64; 3] {
+        self.gyro_bias_sensor_rad_s
+    }
+}
+
 /// Decodes the board's block into [`ImuData`].
 ///
 /// Stateful only for spike rejection and for holding the last good quaternion — there is
@@ -56,6 +87,8 @@ const GYRO_RAD_PER_LSB: f64 = 0.0175 * std::f64::consts::PI / 180.0;
 pub struct SflpDecoder {
     /// Sensor→trunk mounting rotation, scalar-first.
     mount: [f64; 4],
+    /// Fixed sensor-frame rad/s offset, supplied explicitly by the IO entry point.
+    gyro_bias_sensor_rad_s: [f64; 3],
     /// Last quaternion the board actually produced. Held across blocks that arrive before
     /// SFLP has written its table — snapping to identity would report a robot as upright
     /// when its orientation is simply unknown, which is the worst possible lie to tell
@@ -97,8 +130,15 @@ impl SflpDecoder {
     pub const BETA_MOUNT: [f64; 4] = [1.0, 0.0, 0.0, 0.0];
 
     pub fn new(mount: [f64; 4]) -> Self {
+        Self::with_gyro_bias(mount, [0.0; 3])
+    }
+
+    /// Keep correction ahead of mounting rotation and spike rejection; the chip's
+    /// quaternion/fusion state is separate and must not be changed by a rate offset.
+    pub fn with_gyro_bias(mount: [f64; 4], gyro_bias_sensor_rad_s: [f64; 3]) -> Self {
         Self {
             mount,
+            gyro_bias_sensor_rad_s,
             last_quat: [1.0, 0.0, 0.0, 0.0],
             quat_samples: 0,
             gyro_history: [[0.0; 3]; 2],
@@ -120,7 +160,9 @@ impl SflpDecoder {
             i16::from_le_bytes([raw[2], raw[3]]) as f64 * GYRO_RAD_PER_LSB,
             i16::from_le_bytes([raw[4], raw[5]]) as f64 * GYRO_RAD_PER_LSB,
         ];
-        let gyro = rotate(self.mount, gyro_sensor);
+        let gyro = rotate(self.mount, std::array::from_fn(|i| {
+            gyro_sensor[i] - self.gyro_bias_sensor_rad_s[i]
+        }));
 
         // All-zero quaternion bytes mean SFLP has not written its table yet — the board
         // just powered up, or its init failed. Keep the last good value.

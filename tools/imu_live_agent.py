@@ -5,6 +5,7 @@ access is best effort against unrelated privileged tools; see the user guide.
 """
 import argparse
 from contextlib import contextmanager
+from functools import partial
 import hashlib
 import json
 import os
@@ -154,8 +155,12 @@ def direct_message(raw, decode, mount, state, now):
 
 def direct_loop(hz):
     with direct_bus() as (bus, module):
+        calibration = module["load_gyro_calibration"]()
+        decode = partial(module["decode_block"],
+                         gyro_bias_sensor_rad_s=calibration["gyro_bias_sensor_rad_s"])
         emit({"kind": "source", "source": "direct", "detail": "IMU 直读；robotd 未运行",
-              "decoder_sha256": hashlib.sha256(Path(DECODER).read_bytes()).hexdigest()})
+              "decoder_sha256": hashlib.sha256(Path(DECODER).read_bytes()).hexdigest(),
+              "gyro_calibration": calibration})
         state = {}
         servos = ServoReader(bus.fd, no_daemon_process)
         next_servos = 0
@@ -169,7 +174,7 @@ def direct_loop(hz):
                     raise SourceBusy("检测到其他串口读取者，释放串口")
                 checked = time.monotonic()
             raw = bus.read_block(retries=1)
-            emit(direct_message(raw, module["decode_block"], module["MOUNTS"]["default"], state, time.monotonic()))
+            emit(direct_message(raw, decode, module["MOUNTS"]["default"], state, time.monotonic()))
             if time.monotonic() >= next_servos:
                 emit(servos.snapshot())
                 next_servos = time.monotonic() + .1

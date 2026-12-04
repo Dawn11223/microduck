@@ -22,6 +22,7 @@ mod chorale;
 mod control;
 mod emotion;
 mod head_imu;
+mod imu_calibration;
 #[cfg(test)]
 mod gyro_calibration_tests;
 mod idle_head;
@@ -1778,7 +1779,7 @@ fn open_bus(
             return None;
         }
     };
-    io.set_imu_mount(body_imu_mount(board));
+    io.set_imu_calibration(body_imu_mount(board), imu_calibration::gyro_bias(board));
     // Under the same `loud` rule as everything else here — a board waiting on servo power
     // retries this forever. Worth saying at all because the whole tick budget hangs off it,
     // and "turned off in robotd.toml" is otherwise indistinguishable from "this board is slow".
