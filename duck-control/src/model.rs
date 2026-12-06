@@ -354,10 +354,12 @@ pub fn homing_offset(id: u8) -> i32 {
         13 => -43,  // right_hip_pitch
         14 => -10,  // left_ankle
         20 => -25,  // right_hip_yaw
-        21 => -7,   // right_hip_roll
+        // Operator stance trim after tightening the leg/hip screws, 2026-12-06.
+        // H_new = H_old + HOME - observed: 21 uses 2065 -> 2105; 24 uses 1811 -> 1753.
+        21 => 33,   // right_hip_roll
         22 => -487, // left_knee
         23 => 29,   // left_hip_pitch
-        24 => 109,  // right_ankle
+        24 => 51,   // right_ankle
         // Head chain: IDs are wired differently from the official build — see [`JOINT_IDS`].
         //
         // **Both pitch joints were mounted backwards** (found 2026-11-24 with
