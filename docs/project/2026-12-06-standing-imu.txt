@@ -1,0 +1,62 @@
+2026-12-06: practical IMU standing reference after joint-zero trim
+
+Purpose
+Restore the repeatable fixed standard-standing reference after the completed
+joint-zero adjustment in 2f6ded44d8ee15c761de6f068dbfb6ecb70ea831. Joint zeros,
+standard targets, policy units, transport, scaling and filtering are unchanged.
+Runtime mechanism belongs to ../design/robotd-design.md.
+
+Method
+Six independent whole-robot lift/set-down placements: A1-A3 in one heading and
+B1-B3 approximately opposite, same table area, fixed standard targets, policy held.
+Each placement contributes one normalized quaternion-derived mean gravity with
+equal weight. Two further independent placements VB/VA were excluded from fit.
+Frozen candidate SHA256:
+0541c8b4d34a267e12dbfe444d964ab9d18034369a3e748d7b5eb0f751796b4e
+
+M_old (sensor -> trunk, scalar first):
+[0.4852275077697137,-0.5127068178744514,0.49231046090746483,-0.5092311800054334]
+C (additional minimal rotation; M_new = C * M_old):
+[0.9994403569576786,0.004071907678227521,0.03320229588700088,0.0]
+M_new:
+[0.47069781080811457,-0.5273517277699296,0.510219152420695,-0.48991850610241916]
+Total added rotation: 3.8339234435 deg.
+
+Results before application
+Fit residuals A1,A2,A3,B1,B2,B3 (deg):
+[0.31749274,0.55902058,0.54742736,0.72187904,0.54971596,0.45861104]
+RMS0.53953737 deg, maximum0.72187904 deg. A/B mean difference0.22237735 deg.
+Independent VB: 5.68398617 -> 1.85647466 deg (MISSES the 1 deg experiment goal).
+Independent VA: 3.97495616 -> 0.26468050 deg.
+Heldout RMS: 4.90448648 -> 1.32600036 deg (72.96% reduction).
+No holdout was refitted or removed. This is the previously accepted practical
+standing-zero convention. Shared physical lean can be absorbed; these results
+do not establish absolute mounting accuracy or guaranteed sub-degree repeatability.
+
+Existing sensor-frame gyro bias is preserved exactly (rad/s):
+[0.0013553448961419463,0.0034651362207289756,0.011257005131459228]
+It is still subtracted before mount rotation through the shared local file;
+changing the mount naturally changes its representation in trunk coordinates.
+
+Timing evidence
+Source timestamps stayed continuous, maximum gaps approximately41ms. Some SSH/PC
+receives arrived in batches after0.26-0.41s. The initial diagnostic script added
+an overly strict0.2s receiver-arrival gate; its failed assessments were preserved.
+Uniform reassessment gates source continuity and increasing arrival time, keeps
+receiver batching as a warning and still requires latest data age below1s.
+The original preselected B1 window is retained; its same-placement diagnostic
+repeat contributes no additional fit weight. This does not claim transport or
+per-frame chip freshness was fixed. Robotd health endpoints reported no stale blocks.
+
+Regression evidence
+The decoder fixtures recover binary16 sensor XYZ from the FIRST saved state of
+each holdout using M_old; they are not raw UART captures. Reconstruction was
+checked against the recorded quaternion. Synthetic signed gyro counts test that
+the same mount rotates rates and attitude. Residual tilt is preserved rather than
+forcing holdouts upright. The 2026-12-04 replay pins its own historical mount.
+
+Operational limits
+No absolute yaw reference, internal chip calibration or temperature compensation.
+The known near-sensor-w=0 reconstruction issue remains unresolved. No policy/gait
+was enabled for calibration. Installation and two independent on-robot standing
+checks are separate steps; the operator diagnostic record is the deployment ledger.

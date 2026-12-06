@@ -1,0 +1,62 @@
+{
+  "candidate_sha256": "0541c8b4d34a267e12dbfe444d964ab9d18034369a3e748d7b5eb0f751796b4e",
+  "expected_mount_wxyz": [
+    0.47069781080811457,
+    -0.5273517277699296,
+    0.510219152420695,
+    -0.48991850610241916
+  ],
+  "synthetic_gyro_counts": [
+    1000,
+    -500,
+    250
+  ],
+  "fixtures": [
+    {
+      "trial": "V_B",
+      "raw_hex": "e8030cfefa0065b55039d8b8010000",
+      "sensor_xyz_bits": [
+        "0xb565",
+        "0x3950",
+        "0xb8d8"
+      ],
+      "expected_gravity": [
+        0.032596995221613974,
+        -0.0008378598194749877,
+        -0.9994682255546922
+      ],
+      "expected_gyro_rad_s": [
+        0.08766928231486318,
+        -0.2999618025432484,
+        0.15741327061625562
+      ],
+      "source_raw_sha256": "4f925f25ed7593344efd2dd4d56d4ad3510ae9a1d96ef7730f398c67dbc804f2",
+      "source_received_at": "2026-12-06T04:27:13.933825+00:00",
+      "reconstructed_record_error_deg": 0.0,
+      "provenance": "Sensor XYZ recovered from first published holdout quaternion and previous mount, checked against binary16 quantization; signed gyro counts are synthetic. Not a raw UART capture."
+    },
+    {
+      "trial": "V_A",
+      "raw_hex": "e8030cfefa0035b972b5b834010000",
+      "sensor_xyz_bits": [
+        "0xb935",
+        "0xb572",
+        "0x34b8"
+      ],
+      "expected_gravity": [
+        0.0020836713481891117,
+        -0.004307086030022022,
+        -0.9999885535963113
+      ],
+      "expected_gyro_rad_s": [
+        0.08766928231486318,
+        -0.2999618025432484,
+        0.15741327061625562
+      ],
+      "source_raw_sha256": "f6dea86e0f09704710c3aee80fe91c5274e7e9e2988a32cebd6bce62000a5ee2",
+      "source_received_at": "2026-12-06T04:29:21.608315+00:00",
+      "reconstructed_record_error_deg": 0.0,
+      "provenance": "Sensor XYZ recovered from first published holdout quaternion and previous mount, checked against binary16 quantization; signed gyro counts are synthetic. Not a raw UART capture."
+    }
+  ]
+}

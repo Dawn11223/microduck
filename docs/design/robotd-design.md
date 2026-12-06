@@ -369,6 +369,13 @@ includes all 15 bytes so unchanged orientation with an advancing counter is fres
 For this zero3, measured trunk=[sensorZ,-sensorX,-sensorY]; Beta retains its mount.
 The prior board's 1/16.4 gyro coefficient and address124 path are removed.
 
+This zero3's sensor-to-trunk mount also defines its practical standard-standing
+reference, refitted after the 2026-12-06 joint-zero trim from six equally weighted
+independent placements. Unused holdouts retained 1.86/0.26 deg tilt, so this does
+not guarantee sub-degree repeatability or absolute body level. The same rotation
+applies to quaternion, gravity and gyro axes; the independent sensor-frame gyro
+bias below is preserved. Evidence and limits: [dated calibration record](../project/2026-12-06-standing-imu.txt).
+
 **Optional device gyro bias.** `/etc/robot/imu-calibration.json` is loaded once
 at first real bus startup and frozen across retries/recovery. Its exact JSON
 fields are `version: 1`, `board: "zero3"`, `sensor: "lsm6dsv16x"`, and

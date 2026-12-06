@@ -111,21 +111,21 @@ impl Default for SflpDecoder {
 }
 
 impl SflpDecoder {
-    /// This zero3's practical standard-standing reference, fitted on 2026-12-04.
+    /// This zero3's practical standing reference, refitted after joint-zero trim on 2026-12-06.
     /// Six independent placements (three per roughly opposite heading), equal weight,
     /// define mean standing gravity as -Z while preserving every joint-zero parameter.
     /// The additional rotation is left-composed with the previous mount, so attitude
     /// and gyro axes receive the same correction rather than offsetting Euler displays.
     ///
-    /// Two unused holdouts improved from 3.29/3.60 deg to 1.45/1.17 deg residual tilt.
+    /// Two unused holdouts improved from 5.68/3.97 deg to 1.86/0.26 deg residual tilt.
     /// This is accepted as a standing-zero convention, not absolute mounting metrology:
-    /// shared physical body lean can be absorbed, and the initial 1 deg goal was not met.
-    /// It does not calibrate yaw, gyro bias, temperature drift, or the near-zero-w issue.
+    /// shared physical body lean can be absorbed, and not every placement meets 1 deg.
+    /// Sensor-frame gyro bias remains independent. Yaw, thermal drift and the w≈0 issue remain.
     pub const DEFAULT_MOUNT: [f64; 4] = [
-        0.4852275077697137,
-        -0.5127068178744514,
-        0.49231046090746483,
-        -0.5092311800054334,
+        0.47069781080811457,
+        -0.5273517277699296,
+        0.510219152420695,
+        -0.48991850610241916,
     ];
 
     /// The `beta` robot's mount: the power board lies flat, its axes already the trunk's
@@ -365,7 +365,7 @@ mod tests {
         }
     }
 
-    /// Recorded XYZ from the two held-out standing placements on 2026-12-04. These
+    /// Historical 2026-12-04 mount and recorded held-out XYZ. These
     /// retain their measured residual lean: forcing them upright would fit the holdouts.
     /// Signed synthetic gyro counts also catch applying the new frame to attitude only.
     #[test]
@@ -396,7 +396,12 @@ mod tests {
             for (slot, value) in xyz.iter().enumerate() {
                 raw[6 + 2 * slot..8 + 2 * slot].copy_from_slice(&value.to_le_bytes());
             }
-            let mut decoder = SflpDecoder::default();
+            let mut decoder = SflpDecoder::new([
+                0.4852275077697137,
+                -0.5127068178744514,
+                0.49231046090746483,
+                -0.5092311800054334,
+            ]);
             decoder.decode(&raw);
             decoder.decode(&raw);
             let imu = decoder.decode(&raw);
@@ -410,6 +415,42 @@ mod tests {
                 0.07694776867632341,
                 -0.29864692317901476,
                 0.16532083953375934,
+            ]) {
+                assert!((got - expected).abs() < 1e-9, "gyro: {got} vs {expected}");
+            }
+        }
+    }
+
+    /// Independent 2026-12-06 holdouts after joint-zero trim. Sensor XYZ was recovered
+    /// from the published quaternion and old mount, checked against binary16 values.
+    /// These preserve the measured residuals; signed gyro counts are synthetic.
+    #[test]
+    fn new_zero_standing_reference_replays_holdouts() {
+        let fixtures = [
+            ([0xB565u16, 0x3950, 0xB8D8], [
+                0.032596995221613974, -0.0008378598194749877, -0.9994682255546922,
+            ]),
+            ([0xB935u16, 0xB572, 0x34B8], [
+                0.0020836713481891117, -0.004307086030022022, -0.9999885535963113,
+            ]),
+        ];
+        for (xyz, expected_gravity) in fixtures {
+            let mut raw = [0u8; IMU_BLOCK_LEN];
+            for (slot, value) in [1000i16, -500, 250].iter().enumerate() {
+                raw[2 * slot..2 * slot + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            for (slot, value) in xyz.iter().enumerate() {
+                raw[6 + 2 * slot..8 + 2 * slot].copy_from_slice(&value.to_le_bytes());
+            }
+            let mut decoder = SflpDecoder::default();
+            decoder.decode(&raw);
+            decoder.decode(&raw);
+            let imu = decoder.decode(&raw);
+            for (got, expected) in imu.gravity.iter().zip(expected_gravity) {
+                assert!((got - expected).abs() < 1e-9, "gravity: {got} vs {expected}");
+            }
+            for (got, expected) in imu.gyro.iter().zip([
+                0.08766928231486318, -0.2999618025432484, 0.15741327061625562,
             ]) {
                 assert!((got - expected).abs() < 1e-9, "gyro: {got} vs {expected}");
             }
