@@ -348,7 +348,10 @@ pub fn homing_offset(id: u8) -> i32 {
         // two feet came out at z = −105.1 and −104.9 mm against the model's −105.3, and 15.4 mm
         // apart fore-aft. That check is what distinguishes "the reading says 2048" from "the
         // duck is actually at the model's zero pose", and it is worth running every time.
-        10 => 5,    // left_hip_yaw
+        // Operator restored the official stance after tightening/re-fitting the joint,
+        // 2026-12-25: H_new = 5 + (2048 - 1820) = 233.
+        // Applied on the robot; the operator confirmed a successful hardware test.
+        10 => 233,  // left_hip_yaw
         11 => -9,   // left_hip_roll
         12 => 522,  // right_knee       (horn re-fitted 2026-12-03)
         13 => -43,  // right_hip_pitch
